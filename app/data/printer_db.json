@@ -1,8 +1,8 @@
 {
  "source": "OrcaSlicer printer profiles (https://github.com/SoftFever/OrcaSlicer)",
- "source_commit": "4045a87",
- "generated": "2026-10-31",
- "count": 444,
+ "source_commit": "d499ba2d",
+ "generated": "2026-12-02",
+ "count": 447,
  "printers": [
   {
    "vendor": "Afinia",
@@ -226,6 +226,22 @@
    ],
    "type": "bedslinger",
    "display": "Anycubic Kobra 3 Max"
+  },
+  {
+   "vendor": "Anycubic",
+   "model": "Anycubic Kobra 3 Max V2",
+   "bed_x": 426.0,
+   "bed_y": 420.0,
+   "bed_z": 501.0,
+   "shape": "rect",
+   "nozzles": [
+    0.25,
+    0.4,
+    0.6,
+    0.8
+   ],
+   "type": "bedslinger",
+   "display": "Anycubic Kobra 3 Max V2"
   },
   {
    "vendor": "Anycubic",
@@ -3844,6 +3860,33 @@
   },
   {
    "vendor": "Prusa",
+   "model": "Prusa MK4S MMU3",
+   "bed_x": 250.0,
+   "bed_y": 210.0,
+   "bed_z": 220.0,
+   "shape": "rect",
+   "nozzles": [
+    0.4,
+    0.6
+   ],
+   "type": "bedslinger",
+   "display": "Prusa MK4S MMU3"
+  },
+  {
+   "vendor": "Prusa",
+   "model": "Prusa MK4S MMU3 HF",
+   "bed_x": 250.0,
+   "bed_y": 210.0,
+   "bed_z": 220.0,
+   "shape": "rect",
+   "nozzles": [
+    0.4
+   ],
+   "type": "bedslinger",
+   "display": "Prusa MK4S MMU3 HF"
+  },
+  {
+   "vendor": "Prusa",
    "model": "Prusa XL",
    "bed_x": 360.0,
    "bed_y": 360.0,
@@ -5126,9 +5169,11 @@
    "bed_z": 500.0,
    "shape": "rect",
    "nozzles": [
+    0.2,
     0.4,
     0.6,
-    0.8
+    0.8,
+    1.0
    ],
    "type": "corexy_open",
    "display": "Sovol SV08 MAX"
