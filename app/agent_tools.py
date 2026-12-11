@@ -246,7 +246,8 @@ def shell_paths(ctx: Context) -> tuple[list[str], list[str]]:
     libs = [str(config.BUNDLED_LIB_DIR), str(config.USER_LIB_DIR)]
     rw = [str(ctx.root), *sandbox.DEVICES]
     # Buildplate's Python: its virtualenv (sys.prefix) and the interpreter it links to
-    ro = [*SYSTEM_RO, *libs, sys.prefix, str(Path(sys.executable).resolve().parent.parent), str(CADKIT_HOME / "cadkit")]
+    # CADKIT_HOME is Buildplate's code (under /app in the container, already readable); Python must list it to import cadkit
+    ro = [*SYSTEM_RO, *libs, sys.prefix, str(Path(sys.executable).resolve().parent.parent), str(CADKIT_HOME)]
     return rw, ro
 
 
