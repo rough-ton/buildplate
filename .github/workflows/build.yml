@@ -90,6 +90,12 @@ jobs:
             -d '{"code":"cube([20,10,5]);"}' | python3 -c "import json,sys; r=json.load(sys.stdin); print(r['stats']); assert r['stats']['watertight']"
           curl -fsS -X POST http://127.0.0.1:8080/api/render -H 'content-type: application/json' \
             -d '{"code":"include <BOSL2/std.scad>\ncuboid([20,20,10], rounding=2, anchor=BOT);","format":"png"}'
+          # The agent's sandbox works under Docker's default seccomp profile, as the app user:
+          # a command can write its workspace but can't read the rest of /data or open TCP connections.
+          curl -fsS http://127.0.0.1:8080/api/system | python3 -c "import json,sys; s=json.load(sys.stdin)['sandbox']; print(s); assert s['available'], s"
+          # (without the sandbox, the app user can list /data and reach the server on 8080, so each check means something)
+          out=$(docker exec -u 99:100 smoke sh -c 'mkdir -p /tmp/ws && python3 -I /app/app/sandbox.py --rw /tmp/ws --rw /dev/null --ro /usr --ro /bin --ro /lib --ro /lib64 --ro /etc --ro /opt -- /bin/bash -c "echo ok > /tmp/ws/f && cat /tmp/ws/f && ! ls /data 2>/dev/null && ! (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null && echo confined"')
+          echo "$out"; echo "$out" | grep -qx confined
       - name: Container logs
         if: failure()
         run: docker logs smoke || true
