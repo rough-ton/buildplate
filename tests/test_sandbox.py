@@ -142,7 +142,7 @@ async def _raw(port, data: bytes) -> bytes:
     r, w = await asyncio.open_connection("127.0.0.1", port)
     w.write(data)
     await w.drain()
-    out = await asyncio.wait_for(r.read(65536), 10)
+    out = await asyncio.wait_for(r.read(), 10)  # to EOF: the proxy closes after each of these replies
     w.close()
     return out
 
