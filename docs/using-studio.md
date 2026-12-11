@@ -51,11 +51,18 @@ Select **Stop** at any time to cancel. Tokens already used are still recorded.
 
 Each design has its own working folder on the server, which lasts as long as the design. Files you attach are copied into it, and the current design is kept there as `design.scad`. The agent can:
 
-- **Run commands** in a sandbox there, where the server supports it: Python with numpy, scipy, trimesh, lxml and Pillow, and OpenSCAD. It uses this to inspect an attached STL or 3MF, measure, and check fit. Scripts it writes stay for the next request, so a follow-up can build on them.
+- **Run commands** in a sandbox there, where the server supports it: Python with numpy, scipy, trimesh, manifold3d, shapely, lxml and Pillow, and OpenSCAD. It uses this to inspect an attached STL or 3MF, measure, and check fit. Scripts it writes stay for the next request, so a follow-up can build on them.
+- **Use Buildplate's CAD toolbox** (`cadkit`): open and save 3MF projects with their plates and settings, lengthen or thicken parts without distorting their features, move holes and windows, rebuild an assembly from loose parts, check interference, screw lengths and cable routes, render review pictures, and stand-ins for common components (such as the Heltec V4 board, pouch LiPo cells, GPS patches and SMA connectors). Stand-in values that are estimates are marked as such.
 - **Look things up on the web**: datasheets, dimensions, connector layouts, parts. Downloads go in the folder's `downloads/`, and models that see images can read downloaded pictures.
 - **Install Python packages** from PyPI when it needs one.
 
 The trace under each answer shows what it ran, read and fetched. Select **Web** next to the hardware menu to turn web access off (or on) for the next request; Settings > Design agent sets the default. See [the agent's sandbox](security.md#the-agents-sandbox) for what it can and can't reach.
+
+### Adapting an attached model
+
+Attach a 3MF or STL and ask to adapt it ("adapt this case for a Heltec V4 and a 3000 mAh battery", "make it 10 mm taller", "move the USB opening to the side"), and the agent edits that model rather than designing a new one. It changes only what's needed, checks the fit, and saves the result in the same format, so a Bambu Studio project keeps its plates and settings. It asks you first when a choice changes the approach, and lists any hardware you need to change, such as longer screws or a different cable length. See [versions saved as model files](#versions-saved-as-model-files).
+
+This needs the agent's shell (Linux 6.7 or newer; Settings shows whether your server has it). Without it, the agent rebuilds the model in OpenSCAD instead and says so. A request like "a hook like this one" still uses the attachment only as a reference to match.
 
 ### When the agent asks you something
 

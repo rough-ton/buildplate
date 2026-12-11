@@ -39,13 +39,16 @@ MAX_PAGE_TEXT = 60_000
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}
 SYSTEM_RO = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/opt", "/proc", "/sys", "/app")
 PATH_ENV = "/opt/venv/bin:/usr/local/bin:/usr/bin:/bin"
+CADKIT_HOME = Path(__file__).resolve().parent  # holds the cadkit package
+CADKIT_README = CADKIT_HOME / "cadkit" / "README.md"
 
 # Tool definitions, in OpenAI function format (Copilot reuses the name, description and schema).
 BASH = {
     "name": "bash",
     "description": (
         "Run a shell command (bash) in the design's working folder, a sandbox that persists between requests. "
-        "python3 has numpy, scipy, trimesh, lxml and pillow; openscad is installed. Network access follows this "
+        "python3 has numpy, scipy, trimesh, manifold3d, shapely, lxml, pillow and Buildplate's cadkit toolbox; openscad is "
+        "installed. Network access follows this "
         "request's web policy, through a proxy. Returns the exit code and output. Keep each command under the time limit; "
         "write scripts to files and re-run them rather than retyping long code."
     ),
@@ -128,6 +131,7 @@ class Context:
     proxy_token: str | None = None
     proxy_port: int | None = None
     images: list[str] = field(default_factory=list)  # pictures for the model from the last tool call
+    partial: bytes = b""  # output so far of the command running now
 
     @property
     def root(self) -> Path:
@@ -180,9 +184,14 @@ def instructions(ctx: Context, claude_code: bool = False) -> str:
         " current design is design.scad.",
     ]
     if ctx.shell:
-        lines.append(f"- {shell} runs commands there in a sandbox: python3 (numpy, scipy, trimesh, lxml, pillow) and"
-                     " openscad are installed. Use it to inspect attached meshes and 3MF files, measure, and check fit."
-                     f" Each command may run up to {ctx.timeout} seconds; nothing outside the folder is readable.")
+        lines.append(f"- {shell} runs commands there in a sandbox: python3 (numpy, scipy, trimesh, manifold3d, shapely,"
+                     " lxml, pillow) and openscad are installed. Use it to inspect attached meshes and 3MF files, measure,"
+                     f" and check fit. Each command may run up to {ctx.timeout} seconds; nothing outside the folder is"
+                     " readable except the system and Buildplate's toolbox.")
+        lines.append(f"- `import cadkit` gives you a CAD toolbox: open and save 3MF projects with their plates and"
+                     " settings, stretch and recut meshes, rebuild assemblies, check interference, fasteners and cable"
+                     f" routes, render review pictures, and stand-ins for real components. Read {CADKIT_README} before"
+                     " editing a model; don't rewrite these helpers.")
     else:
         lines.append("- There is no shell on this server; you can read and write files in the folder.")
     lines.append("- " + ctx.policy.describe())
@@ -237,7 +246,7 @@ def shell_paths(ctx: Context) -> tuple[list[str], list[str]]:
     libs = [str(config.BUNDLED_LIB_DIR), str(config.USER_LIB_DIR)]
     rw = [str(ctx.root), *sandbox.DEVICES]
     # Buildplate's Python: its virtualenv (sys.prefix) and the interpreter it links to
-    ro = [*SYSTEM_RO, *libs, sys.prefix, str(Path(sys.executable).resolve().parent.parent)]
+    ro = [*SYSTEM_RO, *libs, sys.prefix, str(Path(sys.executable).resolve().parent.parent), str(CADKIT_HOME / "cadkit")]
     return rw, ro
 
 
@@ -268,7 +277,8 @@ def shell_env(ctx: Context) -> dict[str, str]:
     env = {
         # Buildplate's own Python first (with its CAD libraries), then the system
         "PATH": os.path.dirname(sys.executable) + os.pathsep + PATH_ENV, "HOME": str(home), "TMPDIR": str(root / workspace.SCRATCH), "LANG": "C.UTF-8",
-        "PYTHONPATH": str(deps), "PIP_TARGET": str(deps), "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1",
+        # packages the agent installed, then cadkit (the CAD toolbox, read-only in /app)
+        "PYTHONPATH": os.pathsep.join((str(deps), str(CADKIT_HOME))), "PIP_TARGET": str(deps), "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1",
         "MPLBACKEND": "Agg", "OPENSCADPATH": os.pathsep.join((str(config.BUNDLED_LIB_DIR), str(config.USER_LIB_DIR))),
     }
     if ctx.proxy_token and ctx.proxy_port:
@@ -293,12 +303,13 @@ async def bash(ctx: Context, command: str, timeout: int | None = None) -> str:
     )
     timed_out = False
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), limit)
+        out = await asyncio.wait_for(_stream(ctx, proc, command), limit)
     except asyncio.TimeoutError:
         timed_out = True
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
-        out, _ = await proc.communicate()
+        rest, _ = await proc.communicate()
+        out = ctx.partial + rest
     except asyncio.CancelledError:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
@@ -309,6 +320,35 @@ async def bash(ctx: Context, command: str, timeout: int | None = None) -> str:
     head = f"Timed out after {limit} s." if timed_out else f"Exit code {proc.returncode}."
     note = _space_note(ctx)
     return f"{head}\n{text}".rstrip() + note
+
+
+PROGRESS_EVERY = 3.0  # seconds between status updates while a command runs
+
+
+async def _stream(ctx: Context, proc, command: str) -> bytes:
+    """Collect a command's output, telling Studio what it is doing every few seconds
+    (cable routing and mesh booleans can take a while)."""
+    from . import runs
+
+    ctx.partial = b""
+    last_line, last_sent = "", asyncio.get_running_loop().time()
+    assert proc.stdout is not None
+    while True:
+        chunk = await proc.stdout.read(4096)
+        if not chunk:
+            break
+        ctx.partial += chunk
+        lines = [ln for ln in chunk.decode(errors="replace").splitlines() if ln.strip()]
+        if lines:
+            last_line = lines[-1].strip()[:120]
+        now = asyncio.get_running_loop().time()
+        if now - last_sent >= PROGRESS_EVERY:
+            last_sent = now
+            live = runs.get(ctx.run_id)
+            if live is not None:
+                live.emit({"type": "status", "message": f"Running {command[:60]}: {last_line}" if last_line else f"Running {command[:60]}"})
+    await proc.wait()
+    return ctx.partial
 
 
 def _space_note(ctx: Context) -> str:

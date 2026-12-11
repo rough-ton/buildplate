@@ -114,6 +114,12 @@ def test_agent_saves_an_edited_3mf_project(env, monkeypatch):
     events = asyncio.run(go())
     done = events[-1]
     assert done["type"] == "done", done
+    # remix mode: an attached 3MF and a request to adapt it, with a shell to edit it in
+    assert any(e["type"] == "notice" and "edit it rather than start over" in e["message"] for e in events)
+    request = seen[0]["messages"][1]["content"]  # the request (the list grows as the run goes on)
+    assert "Edit that model rather than redesigning it" in request and "attachments/case.3mf" in request
+    assert "not the code to edit" not in request
+    assert "import cadkit" in seen[0]["messages"][0]["content"] and "README.md" in seen[0]["messages"][0]["content"]
     assert done["kind"] == "mesh" and done["code"] == "" and done["title"] == "Heltec V4 case"
     assert "Hardware changes:\n- Use M2x16 screws instead of M2x6" in done["summary"]
     assert "Test Designer" in done["license_note"] and "commercial" in done["license_note"]
@@ -174,3 +180,16 @@ def test_model_files_are_checked(env, monkeypatch):
     assert "outside the working folder" in results[0] and "doesn't exist" in results[1]
     assert "pass the OpenSCAD code, or model_file" in results[2]
     assert events[-1]["type"] == "done" and events[-1]["kind"] == "scad"
+
+
+def test_remix_mode_needs_intent_and_a_shell():
+    from app import reference
+
+    mesh = {"kind": "mesh", "name": "case.3mf", "summary": "A case."}
+    assert reference.remix_mode("adapt this case for a Heltec V4", mesh, True) == "edit"
+    assert reference.remix_mode("make it fit a 3000mAh battery", mesh, True) == "edit"
+    assert reference.remix_mode("adapt this case", mesh, False) == "rebuild"
+    assert reference.remix_mode("a hook like this one", mesh, True) is None  # inspiration only: match it
+    assert reference.remix_mode("adapt this", {"kind": "image", "name": "p.png", "summary": ""}, True) is None
+    text = reference.prompt_text({**mesh, "remix": "rebuild"}, False)
+    assert "no shell" in text and "rebuilt it" in text

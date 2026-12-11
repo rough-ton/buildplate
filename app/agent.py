@@ -376,7 +376,7 @@ async def run(
     # The design's working folder, and the session a follow-up on this connection continues.
     ws = workspace.for_run(design_id)
     if ref:
-        workspace.add_attachment(ws, ref)
+        ref["workspace_path"] = workspace.add_attachment(ws, ref)
     sess = workspace.session(ws, target.id) if design_id else None
     side: asyncio.Queue = asyncio.Queue()
     live = runs.register(run_id, interactive, side.put_nowait)
@@ -387,6 +387,12 @@ async def run(
 
     try:
         tools = await agent_tools.open_context(run_id, ws, policy, vision, a, provider_search=provider_search)
+        if ref:
+            ref["remix"] = references.remix_mode(prompt, ref, tools.shell)
+            if ref["remix"]:
+                yield {"type": "notice", "message": "Adapting the attached model: the agent will edit it rather than start over."
+                       if ref["remix"] == "edit" else
+                       "This server has no shell to edit the attached model with, so the agent will rebuild it in OpenSCAD."}
         system = system_prompt(vision, mode, interactive) + "\n\n" + agent_tools.instructions(tools, method.runtime == "cli:claude")
         yield {"type": "workspace", "shell": tools.shell, "web": policy.mode, "pypi": policy.pypi,
                "search": "provider" if provider_search else ("searxng" if tools.searxng_url else ("claude" if method.runtime == "cli:claude" and policy.web else None))}
