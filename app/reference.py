@@ -3,7 +3,9 @@ source, or G-code. Each is analysed once on upload into what the design agent ne
 a text summary for every model, the source for SCAD, and a picture for vision models
 (the image itself, or a rendered preview of a mesh, SCAD file or G-code toolpath).
 
-The agent treats a reference as something to match, never as the design to edit."""
+The agent treats a reference as something to match, unless the request asks to adapt a
+3MF or STL: then, where the server has a shell, it edits the attached model itself (remix
+mode, issue #48) with Buildplate's cadkit toolbox."""
 
 from __future__ import annotations
 
@@ -121,9 +123,43 @@ INTRO = (
 )
 
 
+REMIX_WORDS = re.compile(
+    r"\b(adapt|modify|remix|edit|alter|change|resize|rework|convert|reuse|stretch|lengthen|shorten|thicken|widen|"
+    r"enlarge|extend|move the|update (it|this|the)|make (it|this|the case|the part) (fit|longer|shorter|taller|thicker|wider|bigger|smaller)|"
+    r"(so|to) (it )?fits?|fit (a|an|the|my))\b", re.I)
+
+
+def remix_mode(prompt: str, ref: dict[str, Any] | None, shell: bool) -> str | None:
+    """How to use an attached model: "edit" it in place (a 3MF or STL, a request to adapt
+    it, and a shell to run cadkit in), "rebuild" it in OpenSCAD (the same, without a
+    shell), or None to just match it."""
+    if not ref or ref.get("kind") != "mesh" or not REMIX_WORDS.search(prompt or ""):
+        return None
+    return "edit" if shell else "rebuild"
+
+
+REMIX_EDIT = (
+    "The user attached a model to adapt. It is in your working folder at {path}. Edit that model rather than "
+    "redesigning it: open it with cadkit (project3mf for a 3MF project, which keeps plates, settings and attribution; "
+    "trimesh for an STL), change only what the request needs, save the result in the same format (for example "
+    "out/{name}), and submit it with model_file and recipe_file. Before an edit that would be expensive to redo or "
+    "when the request leaves a real choice open (which battery, where a part goes, inserts or nuts), ask the user. If "
+    "editing the mesh can't do what's asked, ask before rebuilding it in OpenSCAD instead."
+)
+REMIX_REBUILD = (
+    "The user attached a model to adapt, but this server has no shell to edit meshes with. Rebuild it as parametric "
+    "OpenSCAD that matches it as closely as you can, with the requested changes, and say in the summary that you "
+    "rebuilt it rather than editing the original file."
+)
+
+
 def prompt_text(ref: dict[str, Any], with_image: bool) -> str:
-    """The reference as text, for the request message."""
-    lines = [INTRO, f"Reference: {ref['name']} ({KIND_LABELS[ref['kind']].lower()}). {ref['summary']}"]
+    """The reference as text, for the request message. ref["remix"] (see remix_mode)
+    switches from matching the reference to adapting it."""
+    mode = ref.get("remix")
+    intro = (REMIX_EDIT.format(path=ref.get("workspace_path") or f"attachments/{ref['name']}", name=ref["name"]) if mode == "edit"
+             else REMIX_REBUILD if mode == "rebuild" else INTRO)
+    lines = [intro, f"Reference: {ref['name']} ({KIND_LABELS[ref['kind']].lower()}). {ref['summary']}"]
     if ref.get("image") and with_image:
         lines.append(ref.get("image_note") or "The attached image shows it.")
     if ref.get("source"):

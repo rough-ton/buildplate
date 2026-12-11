@@ -8,4 +8,4 @@ shapely, lxml and Pillow, never on the rest of the app, so it works inside the s
 See README.md in this folder for what each module does.
 """
 
-__all__ = ["project3mf"]
+__all__ = ["assembly", "check", "components", "mesh", "project3mf", "render", "route"]

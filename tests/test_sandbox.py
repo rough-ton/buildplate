@@ -391,8 +391,8 @@ def test_real_sandbox_confines_commands(env):
     (env.tmp / "settings.json").write_text("secret")
     ctx = _ctx(env, P.Policy("off"))
     assert ctx.shell
-    out = asyncio.run(T.bash(ctx, "echo hi > made.txt && cat made.txt && python3 -c 'import trimesh, numpy; print(\"libs ok\")'"))
-    assert out.startswith("Exit code 0.") and "hi" in out and "libs ok" in out
+    out = asyncio.run(T.bash(ctx, "echo hi > made.txt && cat made.txt && python3 -c 'import trimesh, numpy, manifold3d, cadkit.mesh; print(\"libs ok\")'"))
+    assert out.startswith("Exit code 0.") and "hi" in out and "libs ok" in out, out
     denied = asyncio.run(T.bash(ctx, f"cat {env.tmp}/settings.json"))
     assert "Permission denied" in denied and "secret" not in denied
     # no TCP except the proxy, and here not even that (web and PyPI are off)

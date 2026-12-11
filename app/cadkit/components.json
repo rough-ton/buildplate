@@ -1,0 +1,45 @@
+{
+  "_about": "Stand-in components for fit checks. Values under 'measured' come from a datasheet or a measured board; 'estimate' values are conservative guesses to verify before relying on them. Coordinates are in the component's own frame, in mm: origin at the board centre on its bottom face, +X towards the far end (away from USB), +Z up.",
+  "heltec_wifi_lora_32_v4": {
+    "name": "Heltec WiFi LoRa 32 V4",
+    "measured": {
+      "board": [51.7, 25.4, 1.2],
+      "oled_glass_top_above_pcb": 5.2,
+      "oled_window_offset_x": -1.9,
+      "buttons_y": [-8.4, 8.4],
+      "buttons_from_usb_end": 4.8
+    },
+    "estimate": {
+      "oled_glass": [27.0, 15.0],
+      "usb_c": {"size": [7.4, 9.0, 3.3], "overhang": 1.0},
+      "button": [3.5, 3.0, 1.6],
+      "battery_jst_sh125": {"size": [6.5, 4.5, 3.5], "side": "bottom", "at_x": -21.0, "at_y": -6.0, "plug_faces": "-x"},
+      "solar_jst": {"size": [6.5, 4.5, 3.5], "side": "bottom", "at_x": -21.0, "at_y": 4.0, "plug_faces": "-x"},
+      "gnss_8pin": {"size": [11.0, 5.0, 3.5], "side": "bottom", "at_x": 18.0, "at_y": 0.0},
+      "lora_ipex": {"size": [3.0, 3.0, 1.3], "side": "top", "at_x": 23.5, "at_y": -9.0},
+      "wifi_ipex": {"size": [3.0, 3.0, 1.3], "side": "bottom", "at_x": 12.0, "at_y": 9.0},
+      "plug_bend": 6.0
+    },
+    "notes": "Connector positions are from Heltec's layout image: battery (SH1.25 2-pin) underneath at the USB end with its plug facing the end wall, solar next to it, the 8-pin GNSS connector underneath near the far end, the LoRa IPEX on top at the far end, the 2.4 GHz IPEX underneath. Their exact coordinates are estimates: check them against the board."
+  },
+  "gps_patch_module": {
+    "name": "GPS patch antenna module, about 15 mm",
+    "estimate": {"patch": [15.0, 15.0, 4.0], "pcb": [18.0, 18.0, 1.0], "connector_height": 3.0}
+  },
+  "sma_bulkhead": {
+    "name": "SMA bulkhead (panel) connector",
+    "measured": {"thread_diameter": 6.35},
+    "estimate": {"panel_hole": 6.5, "length": 15.0, "nut_across_flats": 8.0, "nut_thickness": 2.0, "max_panel": 4.0},
+    "notes": "SMA and RP-SMA have the same thread; RP-SMA swaps the pin and socket. Check which the antenna needs."
+  },
+  "ipex_pigtail": {
+    "name": "IPEX (U.FL) to SMA pigtail",
+    "measured": {"cable_diameters": {"1.13": 1.13, "1.37": 1.37}, "common_lengths": [50, 80, 100, 150, 200]},
+    "estimate": {"min_bend_radius_x_diameter": 10, "ufl_plug": [2.0, 2.0, 1.6]}
+  },
+  "pouch_lipo": {
+    "name": "Pouch LiPo cell",
+    "notes": "Sized by its dimensions. Pouch cells swell over time: leave about 10 percent of the thickness free. Leads come out of one short side with a protection board.",
+    "estimate": {"swell": 0.1, "pcb_strip": 4.0, "lead_length": 40.0}
+  }
+}
