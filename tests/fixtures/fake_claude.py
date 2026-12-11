@@ -72,7 +72,16 @@ if args[:1] == ["-p"]:
     opt = {args[i]: args[i + 1] for i in range(1, len(args) - 1) if args[i].startswith("--")}
     (cfg / "last-run.json").write_text(json.dumps({"args": args, "env": dict(os.environ), "cwd": os.getcwd(), "cwd_files": sorted(os.listdir(".")), "prompt": prompt}))
     model = opt.get("--model", "sonnet")
-    out({"type": "system", "subtype": "init", "model": "claude-sonnet-5-5" if model == "sonnet" else model, "tools": []})
+    # sessions are saved per working folder, like Claude Code's projects/<folder>/<id>.jsonl
+    import uuid
+
+    session_id = opt.get("--resume") or str(uuid.uuid4())
+    sessions = cfg / "projects" / os.getcwd().replace("/", "-")
+    sessions.mkdir(parents=True, exist_ok=True)
+    with open(sessions / f"{session_id}.jsonl", "a") as fh:
+        fh.write(json.dumps({"prompt": prompt}) + "\n")
+    out({"type": "system", "subtype": "init", "model": "claude-sonnet-5-5" if model == "sonnet" else model, "tools": [],
+         "session_id": session_id})
     if "FAIL_AUTH" in prompt:
         out({"type": "result", "subtype": "success", "is_error": True, "result": "Not logged in · Please run /login"})
         sys.exit(1)
@@ -90,6 +99,17 @@ if args[:1] == ["-p"]:
     init = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake-claude", "version": "1"}}, 1)
     proto["v"] = init["result"]["protocolVersion"]
     code = "cube([20, 10, 5]);"
+
+    def call(name, arguments, rid):
+        r = rpc("tools/call", {"name": name, "arguments": arguments}, rid)
+        return "".join(c.get("text", "") for c in r["result"]["content"] if c["type"] == "text")
+
+    if "PROGRESS" in prompt:
+        call("update_progress", {"steps": [{"title": "Sketch", "status": "done"}, {"title": "Check", "status": "in_progress"}]}, 10)
+    if "ASK_USER" in prompt:
+        answer = call("ask_user", {"questions": [{"question": "Which battery?", "header": "Battery", "options": [
+            {"label": "3000mAh pouch", "description": "36 x 67 x 12 mm"}, {"label": "BL-5C"}]}]}, 11)
+        (cfg / "last-answer.json").write_text(json.dumps(answer))
     resolved = "claude-sonnet-5-5" if model == "sonnet" else model
 
     def response(mid, usage, final_output, content):
@@ -125,7 +145,11 @@ if args[:1] == ["-p"]:
         response("m2", {"input_tokens": 200, "cache_creation_input_tokens": 500, "cache_read_input_tokens": 3000,
                         "cache_creation": {"ephemeral_5m_input_tokens": 500, "ephemeral_1h_input_tokens": 0}}, 120,
                  [{"type": "tool_use", "name": "mcp__buildplate__submit_design", "input": {}}])
-        rpc("tools/call", {"name": "submit_design", "arguments": {"code": code, "title": "Fake block", "summary": "A 20 mm block.", "tags": ["test", "block"]}}, 3)
+        submit = {"code": code, "title": "Fake block", "summary": "A 20 mm block.", "tags": ["test", "block"]}
+        saved = call("submit_design", submit, 3)
+        if saved.startswith("Not saved yet"):
+            (cfg / "held-submit.json").write_text(json.dumps(saved))
+            call("submit_design", submit, 4)
     # step 3: 50 new, 3500 read from cache, 15 output
     response("m3", {"input_tokens": 50, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 3500}, 15, [{"type": "text", "text": "Saved."}])
     out({"type": "result", "subtype": "success", "is_error": False, "result": "Saved.", "num_turns": 3, "total_cost_usd": 0.0321,

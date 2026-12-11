@@ -96,6 +96,13 @@ def load(ref_id: str | None) -> dict[str, Any] | None:
     return meta
 
 
+def source_path(ref_id: str | None) -> Path | None:
+    """The uploaded file as it was attached."""
+    if not ref_id or not _ID.match(ref_id):
+        return None
+    return next((_dir() / ref_id).glob("source.*"), None)
+
+
 def image_path(ref_id: str) -> Path | None:
     ref = load(ref_id)
     return (_dir() / ref_id / ref["image"]) if ref and ref.get("image") else None

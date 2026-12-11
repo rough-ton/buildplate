@@ -22,8 +22,9 @@ from fastapi.staticfiles import StaticFiles
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
 
-from . import agent, auth, auth_methods, claude_code, claude_runtime, config, connections, db, mcmaster, openscad, parts, printers, search, terminal
+from . import agent, auth, auth_methods, claude_code, claude_runtime, config, connections, db, mcmaster, openscad, parts, printers, search, terminal, workspace
 from . import reference as references
+from . import runs as live_runs
 from .mcp_server import mcp
 from .settings import public_connection, store
 from . import updates
@@ -48,6 +49,8 @@ async def lifespan(app: FastAPI):
     config.ensure_dirs()
     db.init()
     store.get()
+    with contextlib.suppress(Exception):
+        workspace.cleanup()  # first requests that never saved a design
     async with mcp.session_manager.run(), claude_runtime.run_mcp.session_manager.run():
         yield
 
@@ -92,6 +95,15 @@ class GenerateBody(BaseModel):
     provider: str | None = None  # pre-connections: a provider family
     hardware_mode: str | None = None  # ask | inventory | order | none; default from settings
     reference: str | None = None  # id from POST /api/references
+
+
+class AnswerBody(BaseModel):
+    question_id: str = Field(min_length=1, max_length=64)
+    answers: list[str | list[str]] = Field(min_length=1, max_length=live_runs.MAX_QUESTIONS)
+
+
+class RunMessageBody(BaseModel):
+    text: str = Field(min_length=1, max_length=live_runs.MAX_MESSAGE)
 
 
 class PartBody(BaseModel):
@@ -585,16 +597,60 @@ async def clear_cache():
 
 
 # ---- design agent ----------------------------------------------------------------
+KEEPALIVE = 20.0  # seconds; an empty line keeps proxies from closing a quiet stream (a question waiting for an answer)
+
+
 @app.post("/api/generate")
 async def generate(body: GenerateBody):
     async def stream():
-        async for ev in agent.run(
+        events = agent.run(
             body.prompt, body.design_id, body.code, connection=body.connection, model=body.model, provider=body.provider,
             hardware_mode=body.hardware_mode, reference=body.reference,
-        ):
-            yield json.dumps(ev) + "\n"
+        ).__aiter__()
+        pending: asyncio.Task | None = None
+        try:
+            while True:
+                if pending is None:
+                    pending = asyncio.ensure_future(events.__anext__())
+                done, _ = await asyncio.wait({pending}, timeout=KEEPALIVE)
+                if not done:
+                    yield "\n"
+                    continue
+                try:
+                    ev = pending.result()
+                except StopAsyncIteration:
+                    break
+                finally:
+                    pending = None
+                yield json.dumps(ev) + "\n"
+        finally:
+            if pending is not None:
+                pending.cancel()
+                with contextlib.suppress(BaseException):
+                    await pending
+            await events.aclose()
 
     return StreamingResponse(stream(), media_type="application/x-ndjson", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+def _run_errors(fn, *args):
+    try:
+        fn(*args)
+    except live_runs.RunError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True}
+
+
+@app.post("/api/runs/{run_id}/answer")
+async def answer_question(run_id: str, body: AnswerBody):
+    """Answer the question a running design request is waiting on (ask_user)."""
+    return _run_errors(live_runs.answer, run_id, body.question_id, body.answers)
+
+
+@app.post("/api/runs/{run_id}/message")
+async def message_run(run_id: str, body: RunMessageBody):
+    """Send the agent a message while it works. It sees it with its next tool result."""
+    return _run_errors(live_runs.send, run_id, body.text)
 
 
 @app.post("/api/references")

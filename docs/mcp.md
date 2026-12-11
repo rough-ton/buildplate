@@ -11,7 +11,7 @@ The endpoint uses the Streamable HTTP transport.
 | `check_design` | Renders code, validates the mesh for printing, returns a report and a four-view preview image |
 | `preview` | Renders a PNG from one or more views: `iso`, `front`, `right`, `top`, `back_iso` |
 | `save_design` | Validates and saves code to the library (as a new design, or a new version of `design_id`), optionally with `tags`. Pass `client`, `model` and `provider` so the Library can show what made the design. Returns STL, 3MF and SCAD links |
-| `generate_design` | Runs Buildplate's own design agent with the default connection and model, or the `connection` and `model` given, tracking tokens in Buildplate. `hardware_mode` sets how hardware is handled; the result includes the bill of materials |
+| `generate_design` | Runs Buildplate's own design agent with the default connection and model, or the `connection` and `model` given, tracking tokens in Buildplate. `hardware_mode` sets how hardware is handled; the result includes the bill of materials. The agent can't ask questions during an MCP request, so it states its assumptions in the summary instead. A follow-up with `design_id` continues the design's agent session on the same connection |
 | `list_designs` | Searches saved designs by title, description, tags, prompt, provider and model, with filters for tags, provider, model, source, printer, size and date. Accepts the same [search syntax](using-studio.md#library-and-search) as the Library |
 | `set_design_tags` | Replaces the tags on a saved design |
 | `get_design` | Returns the code, tags, stats, bill of materials and `generated_by` (origin, provider, model, client) of a saved design |

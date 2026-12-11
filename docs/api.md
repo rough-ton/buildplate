@@ -23,19 +23,36 @@ Event types, in order of appearance:
 
 | Type | Fields |
 | --- | --- |
-| `run` | `run_id`, `provider` (family), `model`, `vision`, `connection`, `connection_label`, `billing` (`api`, `subscription`, `cloud` or `local`) |
+| `run` | `run_id`, `provider` (family), `model`, `vision`, `connection`, `connection_label`, `billing` (`api`, `subscription`, `cloud` or `local`), `interactive` (whether the run can ask questions and take messages) |
 | `reference` | `reference` (`id`, `name`, `kind`, `kind_label`, `summary`, `image_url`), `image_sent` (whether the model got its picture) |
 | `notice` | `message`, e.g. that a model without vision gets a reference's text summary instead of its render |
 | `status` | `message` |
 | `question` | `kind` (`hardware`), `message`, `options` (`value`, `label`, `detail`, `disabled`). Sent instead of running when a request needs hardware and `hardware_mode` is `ask`; send the request again with the chosen `value` |
+| `question` | `kind` (`agent`), `run_id`, `question_id`, `questions` (each `question`, `header`, `multi_select`, `options` with `label` and `description`). The agent is waiting: answer with `POST /api/runs/{run_id}/answer` |
+| `question_closed` | `question_id`, `reason` (`answered` or `timeout`), `answers` |
+| `progress` | `steps` (each `title` and `status`: `pending`, `in_progress` or `done`), the agent's plan for the request |
+| `message_delivered` | `count`: how many messages sent with `POST /api/runs/{run_id}/message` the agent has now seen |
+| `undelivered` | `messages`: messages the agent never saw before the run ended. Studio sends them as the next request |
 | `usage` | `step`, `usage` (this call), `totals` (so far) |
 | `assistant` | `text` |
 | `tool` | `name` |
 | `code` | `code` |
 | `check` | `ok`, `stats` or `error` |
 | `preview` | `image` (base64 PNG) |
-| `done` | `design_id`, `version`, `title`, `code`, `summary`, `stats`, `params`, `totals` |
+| `done` | `design_id`, `version`, `title`, `code`, `summary`, `stats`, `params`, `totals`, `resumed` (whether it continued the design's saved agent session) |
 | `error` | `message`, `totals`; `kind` is `reference` when the request was refused before running because of its reference file (a picture for a model without vision, or a missing file) |
+
+The stream sends an empty line every 20 seconds while nothing else happens (for example while a question waits), so proxies don't close it. Skip empty lines.
+
+Requests made with `POST /api/generate` can ask questions and take messages. Those made through MCP `generate_design` can't.
+
+### `POST /api/runs/{run_id}/answer`
+
+Answers the question a running request is waiting on. Body: `question_id` and `answers`, one entry per question, each a string or a list of strings (for `multi_select` questions, or your own typed answer). Returns 409 when the run has ended or the question is no longer waiting.
+
+### `POST /api/runs/{run_id}/message`
+
+Sends the agent a message while the request runs. Body: `text` (up to 4,000 characters). The agent sees it with its next step. Returns 409 when the run has ended or can't take messages.
 
 ### `POST /api/references`
 
