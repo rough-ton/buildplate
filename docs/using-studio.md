@@ -47,6 +47,16 @@ For a request with several steps, the agent may show its plan as a checklist abo
 
 Select **Stop** at any time to cancel. Tokens already used are still recorded.
 
+### Research, scripts and the working folder
+
+Each design has its own working folder on the server, which lasts as long as the design. Files you attach are copied into it, and the current design is kept there as `design.scad`. The agent can:
+
+- **Run commands** in a sandbox there, where the server supports it: Python with numpy, scipy, trimesh, lxml and Pillow, and OpenSCAD. It uses this to inspect an attached STL or 3MF, measure, and check fit. Scripts it writes stay for the next request, so a follow-up can build on them.
+- **Look things up on the web**: datasheets, dimensions, connector layouts, parts. Downloads go in the folder's `downloads/`, and models that see images can read downloaded pictures.
+- **Install Python packages** from PyPI when it needs one.
+
+The trace under each answer shows what it ran, read and fetched. Select **Web** next to the hardware menu to turn web access off (or on) for the next request; Settings > Design agent sets the default. See [the agent's sandbox](security.md#the-agents-sandbox) for what it can and can't reach.
+
 ### When the agent asks you something
 
 If a request is ambiguous and a wrong guess would be expensive to redo, the agent may stop and ask up to four multiple-choice questions, for example which battery to design around, or whether to use heat-set inserts or nuts. Pick an option for each (some questions let you pick several), or type your own answer, then select **Send answers**. The request waits for you for up to 10 minutes; after that the agent carries on with its best assumption and says which one it made.
@@ -64,8 +74,6 @@ Under each answer you see the tokens and cost for that request. The total for yo
 Keep typing in the same conversation to refine it: "make it 10 mm taller", "add a lip around the top", "the holes should be 5 mm". The agent edits the current design rather than starting over.
 
 Follow-ups on the same AI connection continue the agent's own session, so it remembers everything from earlier requests: what it tried, the measurements it worked out and why each feature is where it is, not just the chat. If you edit the code in Studio between requests, the agent gets your edited code. If you switch to another connection, the agent starts a new session and gets the conversation and the current code instead.
-
-Each design has its own working folder on the server. Files you attach are copied into it, and the current design is kept there.
 
 Select **New** to start a fresh design.
 

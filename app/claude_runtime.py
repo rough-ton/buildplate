@@ -31,11 +31,14 @@ from typing import Any, AsyncIterator
 
 from mcp.server.mcpserver import Context, Image, MCPServer
 
-from . import claude_code, config, connections, db, providers, runs
+from . import agent_tools, claude_code, config, connections, db, egress, netpolicy, providers, runs, sandbox
 from . import parts as parts_lib
 
 SERVER_NAME = "buildplate"
 TOOL_NAMES = ("check_design", "submit_design", "list_parts", "update_progress", "ask_user")
+# Claude Code's built-in tools, by the names Buildplate's own runtimes use for the same thing
+BUILTIN_NAMES = {"Bash": "bash", "Read": "read_file", "Write": "write_file", "Edit": "edit_file",
+                 "WebFetch": "web_fetch", "WebSearch": "web_search"}
 _DONE = object()
 
 
@@ -233,20 +236,49 @@ def friendly_error(text: str) -> tuple[str, str | None]:
     return (text.strip() or "Claude Code stopped unexpectedly.")[:800], None
 
 
+def builtin_tools(ctx: agent_tools.Context | None, workdir: str) -> tuple[list[str], list[str], list[str]]:
+    """Claude Code's own tools for a run: (tools to load, permission rules that allow
+    them, rules that deny). File tools are limited to the workspace by rule; the shell
+    runs every command through the sandbox (CLAUDE_CODE_SHELL_PREFIX); web tools follow
+    the run's policy."""
+    if ctx is None:
+        return [], [], []
+    ws = "/" + workdir.rstrip("/")  # "//abs/path" is an absolute path in a permission rule
+    tools = ["Read", "Write", "Edit"]
+    allow = [f"Read({ws}/**)", f"Write({ws}/**)", f"Edit({ws}/**)"]
+    deny = [f"Write({ws}/.claude/**)", f"Edit({ws}/.claude/**)", f"Write({ws}/.mcp.json)", f"Write({ws}/CLAUDE.md)"]
+    if ctx.shell:
+        tools.append("Bash")
+        allow.append("Bash")
+    if ctx.policy.web:
+        tools += ["WebFetch", "WebSearch"]
+        allow.append("WebSearch")
+        if ctx.policy.mode == "open":
+            allow.append("WebFetch")
+        else:
+            hosts = list(ctx.policy.allowlist) + (list(netpolicy.PYPI_HOSTS) if ctx.policy.pypi else [])
+            allow += [f"WebFetch(domain:{h})" for h in hosts]
+    return tools, allow, deny
+
+
 def build_args(binary: str, model: str, system: str, mcp_config_path: str, max_turns: int,
-               resume: str | None = None, interactive: bool = False) -> list[str]:
+               resume: str | None = None, interactive: bool = False, ctx: agent_tools.Context | None = None,
+               workdir: str = "") -> list[str]:
     from .agent import run_tool_names
 
-    allowed = ",".join(f"mcp__{SERVER_NAME}__{t}" for t in run_tool_names(interactive))
+    tools, allow_rules, deny_rules = builtin_tools(ctx, workdir)
+    allowed = ",".join([f"mcp__{SERVER_NAME}__{t}" for t in run_tool_names(interactive)] + allow_rules)
+    off = [t for t in ("Bash", "Edit", "Write", "Read", "WebFetch", "WebSearch") if t not in tools]
+    disallowed = ",".join(off + ["NotebookEdit", "Task", "Glob", "Grep"] + deny_rules)
     args = [
         binary, "-p",
         "--model", model,
         "--system-prompt", system,
-        "--tools", "",  # no built-in tools: no shell, no file access, no web
-        "--restricted",  # no user settings, no command execution, no bypass modes
+        "--tools", ",".join(tools),  # only the built-in tools named here; "" for none
+        "--restricted",  # ignores settings files (the agent can write in its workspace), no other code-running tools
         "--strict-mcp-config", "--mcp-config", mcp_config_path,
         "--allowedTools", allowed,
-        "--disallowedTools", "Bash,Edit,Write,Read,WebFetch,WebSearch,NotebookEdit,Task",
+        "--disallowedTools", disallowed,
         "--permission-mode", "dontAsk",
         "--max-turns", str(max_turns),
         "--output-format", "stream-json", "--verbose",
@@ -265,10 +297,52 @@ def session_exists(connection_id: str, session_id: str | None) -> bool:
     return any((claude_code.config_dir(connection_id) / "projects").glob(f"*/{session_id}.jsonl"))
 
 
+def shell_wrapper(ctx: agent_tools.Context, confdir: str) -> str:
+    """Write the script Claude Code runs every shell command through
+    (CLAUDE_CODE_SHELL_PREFIX): it points the command at the egress proxy and starts it
+    in the sandbox, so commands get the workspace and nothing else. Claude Code itself
+    keeps a direct connection to Anthropic. Returns the script's path."""
+    import shlex
+
+    rw, ro = agent_tools.shell_paths(ctx)
+    ports = [ctx.proxy_port] if ctx.proxy_port else []
+    argv = agent_tools.launcher(rw, ro, ports, cpu=ctx.timeout + 5, mem_mb=ctx.memory_mb, fsize_mb=min(ctx.workspace_mb, 2048))
+    env = agent_tools.shell_env(ctx)
+    lines = ["#!/bin/sh", "# Buildplate: run each of Claude Code's shell commands in the design's sandbox"]
+    lines += [f"export {k}={shlex.quote(v)}" for k, v in env.items()]
+    if not ctx.proxy_token:
+        lines.append("unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy")
+    lines.append("exec " + " ".join(shlex.quote(a) for a in argv) + ' "$@"')
+    path = os.path.join(confdir, "bp-shell")
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700), "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return path
+
+
+def outer_sandbox(ctx: agent_tools.Context, binary: str, confdir: str, connection_id: str) -> list[str]:
+    """The launcher prefix for Claude Code itself: its own folder, the workspace and
+    the system, and TCP only to HTTPS, HTTP, this server's run endpoint, the egress
+    proxy and any configured proxy. Its shell commands are restricted further."""
+    rw, ro = agent_tools.shell_paths(ctx)
+    home = os.environ.get("HOME") or str(config.DATA_DIR / ".home")
+    rw += [str(claude_code.config_dir(connection_id)), home, tempfile.gettempdir()]
+    ro += [confdir, os.path.dirname(os.path.realpath(binary))]
+    ports = {443, 80, config.PORT}
+    if ctx.proxy_port:
+        ports.add(ctx.proxy_port)
+    for k in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
+        from urllib.parse import urlsplit
+
+        with contextlib.suppress(ValueError):
+            if os.environ.get(k) and urlsplit(os.environ[k]).port:
+                ports.add(urlsplit(os.environ[k]).port)
+    return agent_tools.launcher(rw, ro, sorted(ports))
+
+
 SYSTEM_SUFFIX = """
 
-You are running inside Buildplate. Use only Buildplate's tools. Pass the complete OpenSCAD
-source to check_design and submit_design every time."""
+You are running inside Buildplate. Pass the complete OpenSCAD source to check_design and
+submit_design every time; submit_design is how the design is saved."""
 
 
 async def design_loop(
@@ -285,6 +359,7 @@ async def design_loop(
     workdir: str | None = None,
     resume: str | None = None,
     interactive: bool = False,
+    tools: agent_tools.Context | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run Claude Code for one design request, yielding Studio events. On return,
     state["final"], state["last_good"], state["totals"] and state["session_id"] hold the
@@ -312,7 +387,13 @@ async def design_loop(
             "headers": {"Authorization": f"Bearer {token}"},
         }}}, fh)
 
-    args = build_args(str(binary), model, system + SYSTEM_SUFFIX, mcp_path, max_iterations + 2, resume, interactive)
+    args = build_args(str(binary), model, system + SYSTEM_SUFFIX, mcp_path, max_iterations + 2, resume, interactive, tools, workdir)
+    extra_env = {"MCP_TOOL_TIMEOUT": str((runs.QUESTION_TIMEOUT + 60) * 1000)}
+    if tools is not None and tools.shell:
+        # every shell command goes through the sandbox, and so does Claude Code itself
+        extra_env["CLAUDE_CODE_SHELL_PREFIX"] = shell_wrapper(tools, confdir)
+        extra_env["BASH_MAX_TIMEOUT_MS"] = str(tools.timeout * 1000)
+        args = outer_sandbox(tools, str(binary), confdir, connection_id) + args
     if images:
         # a plain-text prompt cannot carry a picture: send one stream-json user message instead
         args.insert(args.index("--output-format"), "--input-format")
@@ -326,7 +407,7 @@ async def design_loop(
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        env=claude_code.child_env(connection_id, {"MCP_TOOL_TIMEOUT": str((runs.QUESTION_TIMEOUT + 60) * 1000)}),
+        env=claude_code.child_env(connection_id, extra_env),
         cwd=workdir, limit=32 * 1024 * 1024,
     )
     totals = state["totals"]
@@ -411,6 +492,11 @@ async def design_loop(
                 for block in msg.get("content") or []:
                     if block.get("type") == "text" and block.get("text", "").strip():
                         await run.queue.put({"type": "assistant", "text": block["text"].strip()})
+                    elif block.get("type") == "tool_use" and block.get("name") in BUILTIN_NAMES:
+                        # Claude Code's own tools run inside it; Buildplate only sees them here
+                        args_ = block.get("input") or {}
+                        await run.queue.put({"type": "tool", "name": BUILTIN_NAMES[block["name"]],
+                                             "detail": agent_tools.describe(block["name"], args_)})
                 if mid:
                     st = step_entry(mid)
                     if not st["usage"] and msg.get("usage"):

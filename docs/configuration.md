@@ -33,6 +33,14 @@ Adding or changing connections needs a signed-in password session, or a request 
 | Image previews | Automatic | Send render previews to the model: Automatic, Always send, Never send |
 | Preview size | 768 px | Resolution of the four-view preview sheet |
 | Extra instructions | empty | Added to every request |
+| Let the agent run commands in the sandbox | on | A shell in the design's working folder. Only takes effect where the [sandbox](security.md#the-agents-sandbox) is available (Linux 6.7 or newer); Settings shows whether it is |
+| Allow installing Python packages from PyPI | on | `pip install` from pypi.org, whatever web access is set to. Packages go in the working folder's `.pydeps` |
+| Web access | Open | Open (any public site), Allowlist (only the domains listed) or Off. Studio's **Web** button changes it for one request. The agent can never reach private or local addresses |
+| Allowed domains | empty | For Allowlist mode, one per line; subdomains are included |
+| SearXNG address | empty | Web search for connections whose provider has no built-in search (local models, for example). Providers with their own search (Anthropic, OpenAI, Gemini, xAI and others) use it instead; Claude plans search through Claude Code |
+| Command time limit | 300 s | Per shell command (10 to 1,800) |
+| Memory per command | 4096 MB | Address-space limit for each command |
+| Working folder limit | 2048 MB | The agent is told to clean up when its folder is bigger |
 
 ### Printers
 
@@ -122,7 +130,8 @@ Settings files from before connections existed are converted automatically on fi
 ├── .secret            encryption key (keep it with your backups)
 ├── buildplate.db       designs, versions, conversations, usage (SQLite)
 ├── cache/             rendered STL, 3MF and PNG files (safe to delete)
-├── workspaces/        one working folder per design: attached files, design.scad and the agent's saved conversation
+├── workspaces/        one working folder per design: attached files, design.scad, and whatever the agent keeps there
+├── workspace-state/   Buildplate's saved agent conversations for each working folder (outside the agent's reach)
 ├── designs/           reserved for exports
 ├── libraries/         your own OpenSCAD libraries
 ├── tools/claude-code/ Claude Code, installed when you add a Claude plan connection

@@ -326,6 +326,12 @@ async function Studio(root, [designId]) {
   const hwSel = h("select", { class: "hw-select", "aria-label": "Hardware for this request", title: "How to handle screws, inserts, magnets and other hardware" },
     ...Object.entries(HARDWARE_MODES).map(([v, l]) => h("option", { value: v }, `Hardware: ${l}`)));
   hwSel.value = app.settings.agent.hardware_mode || "ask";
+  // Web access for the next request: on follows Settings (or opens it when Settings has it off).
+  const webDefault = (app.settings.agent.web_access || "open") !== "off";
+  let webOn = webDefault;
+  const webBtn = h("button", { class: "btn btn-ghost btn-sm web-toggle", type: "button", "aria-pressed": String(webOn),
+    title: "Let the agent look things up on the web for this request (datasheets, dimensions, parts)" }, "Web");
+  webBtn.addEventListener("click", () => { webOn = !webOn; webBtn.setAttribute("aria-pressed", String(webOn)); });
   // OpenAI asks apps to show when a request uses the ChatGPT plan, with a usage link.
   // Copilot plan requests get the same note.
   const planLink = h("a", { target: "_blank", rel: "noopener noreferrer" }, "Manage usage");
@@ -346,7 +352,7 @@ async function Studio(root, [designId]) {
     chat,
     h("div", { class: "composer" }, refSlot, prompt, fileInput,
       h("div", { class: "composer-foot" }, picker, attachBtn, h("span", { class: "spacer" }), sendBtn),
-      h("div", { class: "row composer-meta" }, hwSel, planNote, noModelNote, h("span", { class: "spacer" }), sessionMeter)));
+      h("div", { class: "row composer-meta" }, hwSel, webBtn, planNote, noModelNote, h("span", { class: "spacer" }), sessionMeter)));
 
   // ---- center: stage
   const viewEl = h("div", { class: "viewer" });
@@ -868,7 +874,9 @@ async function Studio(root, [designId]) {
   }
 
   // What the trace shows for each tool call (update_progress shows its checklist instead)
-  const TOOL_LABELS = { check_design: "Checking design", submit_design: "Saving design", list_parts: "Looking up parts", ask_user: "Asking you" };
+  const TOOL_LABELS = { check_design: "Checking design", submit_design: "Saving design", list_parts: "Looking up parts", ask_user: "Asking you",
+    bash: "Running", read_file: "Reading", write_file: "Writing", edit_file: "Editing", web_fetch: "Fetching", web_search: "Searching the web for" };
+  const WEB_MODES = { open: "web on", allowlist: "web on (allowlist)", off: "web off" };
 
   // The agent's own questions (ask_user): pick an option per question (or several, or
   // type one), then send. The run waits for the answer.
@@ -973,7 +981,7 @@ async function Studio(root, [designId]) {
       const res = await fetch("/api/generate", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ prompt: text, design_id: s.designId, code: codeForAI(), connection, model, hardware_mode: hwSel.value, reference: ref?.id || null }),
+        body: JSON.stringify({ prompt: text, design_id: s.designId, code: codeForAI(), connection, model, hardware_mode: hwSel.value, reference: ref?.id || null, web: webOn === webDefault ? null : webOn }),
         signal: s.abort.signal,
       });
       if (res.status === 401) { showLogin(); return; }
@@ -995,7 +1003,9 @@ async function Studio(root, [designId]) {
             if (s.interactive) prompt.placeholder = "Message the agent while it works";
           } else if (ev.type === "status") status.lastChild.textContent = ev.message;
           else if (ev.type === "assistant") body.textContent = ev.text;
-          else if (ev.type === "tool" && TOOL_LABELS[ev.name]) trace.append(h("div", {}, TOOL_LABELS[ev.name]));
+          else if (ev.type === "tool" && TOOL_LABELS[ev.name]) trace.append(h("div", { class: ev.detail ? "tool-line" : null, title: ev.detail || null },
+            TOOL_LABELS[ev.name], ev.detail ? h("code", {}, ev.detail) : null));
+          else if (ev.type === "workspace") trace.append(h("div", {}, `Working folder: ${ev.shell ? "sandboxed shell" : "files only"}, ${WEB_MODES[ev.web] || ev.web}`));
           else if (ev.type === "question" && ev.kind === "agent") askAgent(msgEl, ev);
           else if (ev.type === "question") askHardware(msgEl, ev, text, ref);
           else if (ev.type === "question_closed") closeQuestion(msgEl, ev);
@@ -2293,7 +2303,46 @@ async function Settings(root, [flag] = []) {
         field("Max output tokens", bind("agent.max_output_tokens", "number", { min: 512, step: 512 })),
         field("Image previews", bind("agent.vision", "select", { options: [["auto", "Automatic"], ["on", "Always send"], ["off", "Never send"]] }), "Images cost tokens")),
       h("div", { class: "grid-2", style: "margin-top:16px" }, field("Preview size (px)", bind("agent.preview_size", "number", { min: 256, max: 2048, step: 64 }), "Smaller previews use fewer tokens.")),
-      h("div", { style: "margin-top:16px" }, field("Extra instructions", bind("agent.extra_instructions", "textarea", { rows: 3 }), "Added to every request. For example: prefer BOSL2, always add 1 mm chamfers, design for PETG.")));
+      h("div", { style: "margin-top:16px" }, field("Extra instructions", bind("agent.extra_instructions", "textarea", { rows: 3 }), "Added to every request. For example: prefer BOSL2, always add 1 mm chamfers, design for PETG.")),
+      workspaceSettings());
+  }
+
+  // The agent's working folder: sandboxed shell, web access and limits (issue #48).
+  function workspaceSettings() {
+    const a = draft.agent;
+    const check = (key, label) => {
+      const cb = h("input", { type: "checkbox", checked: !!a[key] });
+      cb.addEventListener("change", () => { a[key] = cb.checked; markDirty(); });
+      return h("label", { class: "check-row" }, cb, h("span", {}, label));
+    };
+    const shellStatus = h("span", {}, "Checking this server...");
+    api("/api/system").then((sys) => {
+      const sb = sys.sandbox || {};
+      shellStatus.textContent = sb.available
+        ? `Available: Landlock version ${sb.abi}${sb.signals_scoped ? "" : " (on Linux 6.12 or newer the sandbox also stops commands from signalling other processes)"}.`
+        : `Not available on this server: ${sb.reason}`;
+    }).catch(() => { shellStatus.textContent = ""; });
+    const allow = h("textarea", { rows: 3, placeholder: "heltec.org\nmouser.com", "aria-label": "Allowed domains" }, (a.web_allowlist || []).join("\n"));
+    allow.addEventListener("input", () => { a.web_allowlist = allow.value; markDirty(); });
+    const allowField = field("Allowed domains", allow, "One per line. Subdomains are included.");
+    const mode = bind("agent.web_access", "select", { options: [["open", "Open: any public site"], ["allowlist", "Allowlist: only the domains below"], ["off", "Off"]] });
+    const sync = () => { allowField.hidden = mode.value !== "allowlist"; };
+    mode.addEventListener("change", sync);
+    sync();
+    return h("div", { class: "subsection", style: "margin-top:24px" },
+      h("h3", {}, "Working folder, shell and web"),
+      h("p", { class: "hint" }, "Each design has its own working folder. The agent can run commands there in a sandbox: it can't read anything else on the server, and it reaches the network only through Buildplate, which never connects to this server or your local network."),
+      h("div", { class: "grid-2" },
+        h("div", {}, check("shell", "Let the agent run commands in the sandbox"), h("p", { class: "hint" }, shellStatus)),
+        h("div", {}, check("pypi", "Allow installing Python packages from PyPI"), h("p", { class: "hint" }, "Works whatever web access is set to."))),
+      h("div", { class: "grid-2", style: "margin-top:12px" },
+        field("Web access", mode, "The agent can look up datasheets, dimensions and parts. You can turn it off or on per request in Studio."),
+        field("SearXNG address", bind("agent.searxng_url", "url", { placeholder: "http://searxng.lan:8080" }), "Web search for connections whose provider has none of its own, such as local models. Optional.")),
+      allowField,
+      h("div", { class: "grid-4", style: "margin-top:12px" },
+        field("Command time limit (s)", bind("agent.command_timeout", "number", { min: 10, max: 1800 })),
+        field("Memory per command (MB)", bind("agent.memory_mb", "number", { min: 256, step: 256 })),
+        field("Working folder limit (MB)", bind("agent.workspace_mb", "number", { min: 64, step: 64 }))));
   }
 
   // ---- parts catalog sources

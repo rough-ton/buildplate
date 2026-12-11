@@ -17,7 +17,7 @@ curl -N http://localhost:8080/api/generate \
   -d '{"prompt": "A 40 mm cable clip for a 6 mm cable"}'
 ```
 
-Body fields: `prompt` (required), `design_id` (to modify an existing design), `code` (start from this code instead of the saved version), `connection` (a connection id from `GET /api/connections`) and `model` (override the default), and `hardware_mode` (`ask`, `inventory`, `order` or `none`; see [Parts inventory](parts.md)). `reference` is the id of a reference file uploaded with `POST /api/references`. The older `provider` field (a provider family such as `anthropic`) still works and picks the first enabled connection of that family.
+Body fields: `prompt` (required), `design_id` (to modify an existing design), `code` (start from this code instead of the saved version), `connection` (a connection id from `GET /api/connections`) and `model` (override the default), and `hardware_mode` (`ask`, `inventory`, `order` or `none`; see [Parts inventory](parts.md)). `reference` is the id of a reference file uploaded with `POST /api/references`. `web` (`true` or `false`) turns web access on or off for this request; leave it out to follow Settings. The older `provider` field (a provider family such as `anthropic`) still works and picks the first enabled connection of that family.
 
 Event types, in order of appearance:
 
@@ -26,6 +26,7 @@ Event types, in order of appearance:
 | `run` | `run_id`, `provider` (family), `model`, `vision`, `connection`, `connection_label`, `billing` (`api`, `subscription`, `cloud` or `local`), `interactive` (whether the run can ask questions and take messages) |
 | `reference` | `reference` (`id`, `name`, `kind`, `kind_label`, `summary`, `image_url`), `image_sent` (whether the model got its picture) |
 | `notice` | `message`, e.g. that a model without vision gets a reference's text summary instead of its render |
+| `workspace` | `shell` (whether the agent has a sandboxed shell), `web` (`open`, `allowlist` or `off`), `pypi`, `search` (`provider`, `searxng`, `claude` or `null`) |
 | `status` | `message` |
 | `question` | `kind` (`hardware`), `message`, `options` (`value`, `label`, `detail`, `disabled`). Sent instead of running when a request needs hardware and `hardware_mode` is `ask`; send the request again with the chosen `value` |
 | `question` | `kind` (`agent`), `run_id`, `question_id`, `questions` (each `question`, `header`, `multi_select`, `options` with `label` and `description`). The agent is waiting: answer with `POST /api/runs/{run_id}/answer` |
@@ -35,7 +36,7 @@ Event types, in order of appearance:
 | `undelivered` | `messages`: messages the agent never saw before the run ended. Studio sends them as the next request |
 | `usage` | `step`, `usage` (this call), `totals` (so far) |
 | `assistant` | `text` |
-| `tool` | `name` |
+| `tool` | `name`, and for workspace tools (`bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`, `web_search`) a short `detail`: the command, path, address or query |
 | `code` | `code` |
 | `check` | `ok`, `stats` or `error` |
 | `preview` | `image` (base64 PNG) |

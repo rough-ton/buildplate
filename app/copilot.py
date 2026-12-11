@@ -24,7 +24,7 @@ import tempfile
 import time
 from typing import Any, AsyncIterator
 
-from . import config, db, providers, runs
+from . import agent_tools, config, db, providers, runs
 from . import parts as parts_lib
 from .auth_methods import MethodError
 
@@ -247,6 +247,7 @@ async def design_loop(
     resume: str | None = None,
     resume_text: str | None = None,
     interactive: bool = False,
+    tools: agent_tools.Context | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run one design request on Copilot, yielding Studio events. On return state["final"],
     state["last_good"] and state["session_id"] hold the outcome; problems are raised as
@@ -328,12 +329,31 @@ async def design_loop(
                 "update_progress": update_progress, "ask_user": ask_user}
     from .agent import run_tool_names
 
-    names = run_tool_names(interactive)
+    names = list(run_tool_names(interactive))
+    schemas = dict(_SCHEMAS)
+    if tools is not None:
+        for d in agent_tools.tool_defs(tools):
+            fn = d["function"]
+            names.append(fn["name"])
+            schemas[fn["name"]] = (fn["description"], fn["parameters"])
+
+            async def workspace_tool(args: dict[str, Any], _name: str = fn["name"]) -> Any:
+                from copilot import ToolBinaryResult, ToolResult
+
+                out["tools"].append(_name)
+                put({"type": "tool", "name": _name, "detail": agent_tools.describe(_name, args)})
+                text = runs.with_messages(run_id, await agent_tools.call(tools, _name, args))
+                pics = tools.images[-2:] if vision else []
+                tools.images.clear()
+                binary = [ToolBinaryResult(data=b, mime_type="image/png", type="image", description="Picture") for b in pics] or None
+                return ToolResult(text_result_for_llm=text, binary_results_for_llm=binary)
+
+            handlers[fn["name"]] = workspace_tool
 
     def make_tool(name: str) -> Any:
         from copilot import Tool, ToolResult
 
-        desc, schema = _SCHEMAS[name]
+        desc, schema = schemas[name]
 
         async def handler(inv: Any) -> Any:
             try:
