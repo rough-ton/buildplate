@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
 
-from . import agent, auth, auth_methods, claude_code, claude_runtime, config, connections, db, mcmaster, openscad, parts, printers, search, terminal, workspace
+from . import agent, auth, auth_methods, claude_code, claude_runtime, config, connections, db, mcmaster, openscad, parts, printers, sandbox, search, terminal, workspace
 from . import reference as references
 from . import runs as live_runs
 from .mcp_server import mcp
@@ -95,6 +95,7 @@ class GenerateBody(BaseModel):
     provider: str | None = None  # pre-connections: a provider family
     hardware_mode: str | None = None  # ask | inventory | order | none; default from settings
     reference: str | None = None  # id from POST /api/references
+    web: bool | None = None  # this request's web access: None follows Settings
 
 
 class AnswerBody(BaseModel):
@@ -577,6 +578,7 @@ async def system():
         "python": platform.python_version(),
         "packages": {p: _pkg(p) for p in ("litellm", "mcp", "fastapi", "trimesh", "manifold3d")},
         "mcp_path": "/mcp",
+        "sandbox": sandbox.status(),
     }
 
 
@@ -605,7 +607,7 @@ async def generate(body: GenerateBody):
     async def stream():
         events = agent.run(
             body.prompt, body.design_id, body.code, connection=body.connection, model=body.model, provider=body.provider,
-            hardware_mode=body.hardware_mode, reference=body.reference,
+            hardware_mode=body.hardware_mode, reference=body.reference, web=body.web,
         ).__aiter__()
         pending: asyncio.Task | None = None
         try:

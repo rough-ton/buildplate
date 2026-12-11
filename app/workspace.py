@@ -32,7 +32,7 @@ from . import config, db
 ORPHAN_AGE = 24 * 3600  # seconds before an unlinked workspace is removed
 MAX_TRANSCRIPT_CHARS = 400_000  # larger LiteLLM transcripts are dropped (the chat history is used instead)
 _ID = re.compile(r"^ws_[A-Za-z0-9_-]{16}$")
-PRIVATE = ".buildplate"  # Buildplate's own files inside a workspace
+SCRATCH = ".tmp"  # the agent's temporary folder inside its workspace, emptied before each run
 
 
 def root() -> Path:
@@ -48,6 +48,17 @@ def path(ws: str) -> Path:
     return root() / ws
 
 
+def state_path(ws: str) -> Path:
+    """Buildplate's own files for a workspace (saved conversations), kept outside it so
+    the agent, which can write anywhere in its workspace, can't change them."""
+    if not _ID.match(ws or ""):
+        raise ValueError("bad workspace id")
+    d = config.DATA_DIR / "workspace-state" / ws
+    d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d.parent, 0o700)
+    return d
+
+
 def for_run(design_id: str | None) -> str:
     """The workspace for a request: the design's own, or a new one for a new design."""
     ws = db.design_workspace(design_id) if design_id else None
@@ -56,9 +67,28 @@ def for_run(design_id: str | None) -> str:
         if design_id and db.get_design(design_id):
             db.link_workspace(design_id, ws)
     p = path(ws)
-    (p / PRIVATE).mkdir(parents=True, exist_ok=True)
+    p.mkdir(parents=True, exist_ok=True)
     os.chmod(p, 0o700)
     return ws
+
+
+def scratch(ws: str) -> Path:
+    """An empty temporary folder for this run, inside the workspace."""
+    d = path(ws) / SCRATCH
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir()
+    return d
+
+
+def size_mb(ws: str) -> float:
+    total = 0
+    for dirpath, _dirs, files in os.walk(path(ws)):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(dirpath, f)).st_size
+            except OSError:
+                pass
+    return total / 1024 / 1024
 
 
 def link(design_id: str, ws: str) -> None:
@@ -93,6 +123,7 @@ def save_design(ws: str, code: str) -> None:
 def remove(ws: str | None) -> None:
     if ws and _ID.match(ws):
         shutil.rmtree(root() / ws, ignore_errors=True)
+        shutil.rmtree(config.DATA_DIR / "workspace-state" / ws, ignore_errors=True)
         db.forget_sessions(workspace=ws)
 
 
@@ -132,7 +163,7 @@ def save_session(ws: str, connection_id: str, runtime: str, session_id: str, cod
 
 
 def transcript_path(ws: str, connection_id: str) -> Path:
-    return path(ws) / PRIVATE / f"transcript-{connection_id}.json"
+    return state_path(ws) / f"transcript-{connection_id}.json"
 
 
 def load_transcript(ws: str, connection_id: str) -> list[dict[str, Any]] | None:

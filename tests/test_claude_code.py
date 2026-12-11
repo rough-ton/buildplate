@@ -245,13 +245,19 @@ def test_design_run_through_claude_code(server):
 
     log = json.loads((env.claude_code.config_dir(cid) / "last-run.json").read_text())
     args = log["args"]
-    assert args[args.index("--tools") + 1] == "" and "--restricted" in args and "--strict-mcp-config" in args
+    # file tools limited to the workspace, web on (the default), no shell where there is no sandbox
+    assert args[args.index("--tools") + 1] == "Read,Write,Edit,WebFetch,WebSearch"
+    assert "--restricted" in args and "--strict-mcp-config" in args
+    ws = "/" + log["cwd"]
     assert args[args.index("--allowedTools") + 1] == ",".join(
-        f"mcp__buildplate__{t}" for t in ("check_design", "submit_design", "list_parts", "update_progress", "ask_user"))
+        [f"mcp__buildplate__{t}" for t in ("check_design", "submit_design", "list_parts", "update_progress", "ask_user")]
+        + [f"Read({ws}/**)", f"Write({ws}/**)", f"Edit({ws}/**)", "WebSearch", "WebFetch"])
+    assert args[args.index("--disallowedTools") + 1].startswith("Bash,NotebookEdit,Task,Glob,Grep,")
+    assert "CLAUDE_CODE_SHELL_PREFIX" not in log["env"] and args[0] == "-p"  # not inside the sandbox launcher
     assert args[args.index("--permission-mode") + 1] == "dontAsk" and "--resume" not in args
     assert "ANTHROPIC_API_KEY" not in log["env"] and "CLAUDE_CODE_USE_BEDROCK" not in log["env"]
     # the design's own working folder, with no run token in it
-    assert log["cwd"].startswith(str(env.config.DATA_DIR / "workspaces")) and log["cwd_files"] == [".buildplate"]
+    assert log["cwd"].startswith(str(env.config.DATA_DIR / "workspaces")) and log["cwd_files"] == [".tmp"]
     assert not log["args"][log["args"].index("--mcp-config") + 1].startswith(log["cwd"])
     assert "a 20 mm test block" in log["prompt"]
     assert "Do not ask the user questions" not in args[args.index("--system-prompt") + 1]

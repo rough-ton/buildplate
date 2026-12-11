@@ -65,6 +65,16 @@ The message after it is OpenSCAD's own error. A permission error on a `.config` 
 
 Thumbnails are rendered by OpenSCAD on first view. If they stay blank, check the container log for OpenSCAD errors and confirm the design still renders in Studio.
 
+## Settings says the agent's shell isn't available
+
+The agent's shell needs Linux's Landlock sandbox, version 4 or newer. Settings > Design agent says what's missing:
+
+- **"needs Linux 6.7 or newer"** or **"can't restrict network connections"**: the host's kernel is too old. Unraid 7.1 and newer, and current Ubuntu, Debian and Fedora kernels qualify. The agent still works without a shell: it can read and write files in its working folder and use the web.
+- **"Landlock is turned off in this kernel"**: add `landlock` to the kernel's `lsm=` boot option.
+- **"The container's seccomp profile blocks Landlock"**: update Docker to 23 or newer, or check that you haven't set a custom seccomp profile.
+
+You don't need to give the container extra privileges, and you shouldn't: Buildplate is designed to sandbox the agent without them.
+
 ## Where are the logs?
 
 ```bash

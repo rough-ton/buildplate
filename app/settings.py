@@ -90,6 +90,16 @@ DEFAULTS: dict[str, Any] = {
         "hardware_mode": "ask",  # ask | inventory | order | none (see parts.py)
         "preview_size": 768,
         "extra_instructions": "",
+        # The agent's workspace tools (issue #48): a shell and file access in a sandbox,
+        # and web access. See sandbox.py and netpolicy.py.
+        "shell": True,  # only takes effect where the sandbox is supported
+        "web_access": "open",  # open | allowlist | off
+        "web_allowlist": [],  # domains for allowlist mode; subdomains included
+        "pypi": True,  # package installs from PyPI, whatever web_access is
+        "searxng_url": "",  # web search for connections whose provider has none
+        "command_timeout": 300,  # seconds for one shell command
+        "memory_mb": 4096,  # per shell command
+        "workspace_mb": 2048,  # per design workspace
     },
     # Saved printer profiles. The active one is exposed as settings["printer"].
     "printers": [],
@@ -523,6 +533,20 @@ def _validate(s: dict[str, Any]) -> None:
         raise ValueError("Unknown connection for the design agent")
     if a.get("hardware_mode") not in ("ask", "inventory", "order", "none"):
         a["hardware_mode"] = "ask"
+    a["shell"] = a.get("shell") not in (False, "false", "off", 0)
+    a["pypi"] = a.get("pypi") not in (False, "false", "off", 0)
+    if a.get("web_access") not in ("open", "allowlist", "off"):
+        a["web_access"] = "open"
+    from .netpolicy import clean_domains
+
+    a["web_allowlist"] = clean_domains(a.get("web_allowlist") or [])
+    url = str(a.get("searxng_url") or "").strip().rstrip("/")
+    if url and not re.fullmatch(r"https?://[^\s/]+(/[^\s]*)?", url):
+        raise ValueError("The SearXNG address must start with http:// or https://.")
+    a["searxng_url"] = url
+    a["command_timeout"] = max(10, min(int(a.get("command_timeout") or 300), 1800))
+    a["memory_mb"] = max(256, min(int(a.get("memory_mb") or 4096), 65536))
+    a["workspace_mb"] = max(64, min(int(a.get("workspace_mb") or 2048), 102400))
     up = s.setdefault("updates", {})
     up["check"] = up.get("check") not in (False, "false", "off", 0)
     pt = s.setdefault("parts", {})

@@ -241,7 +241,7 @@ def test_scad_reference_is_kept_apart_from_the_design_code(env, monkeypatch):
     assert json.dumps(follow).count("```openscad-reference") == 1
     assert follow[-1]["content"].startswith("Requested change: make it taller")
     # without a saved conversation, the reference is only recalled by name and summary
-    for f in (workspace.path(ws) / ".buildplate").glob("transcript-*.json"):
+    for f in workspace.state_path(ws).glob("transcript-*.json"):
         f.unlink()
     _run(env, "make it wider", design_id=design_id)
     follow = seen[2]

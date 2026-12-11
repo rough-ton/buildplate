@@ -15,7 +15,7 @@ import re
 import time
 from typing import Any, AsyncIterator
 
-from . import connections, db, openscad, parts, providers, runs, workspace
+from . import agent_tools, connections, db, netpolicy, openscad, parts, providers, runs, workspace
 from . import reference as references
 from .auth_methods import MethodError
 from .settings import store
@@ -272,12 +272,14 @@ async def run(
     provider: str | None = None,
     hardware_mode: str | None = None,
     reference: str | None = None,
+    web: bool | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run the design loop. connection and model default to the design agent's
     settings; provider (a provider family) is the pre-connections way to choose and
     picks the first enabled connection of that family. The connection's method picks
     the runtime: Buildplate's own LiteLLM loop, or Claude Code for a Claude plan.
-    reference is the id of an uploaded reference file (see reference.py)."""
+    reference is the id of an uploaded reference file (see reference.py). web is the
+    request's web toggle (None follows Settings; see netpolicy.for_request)."""
     try:
         target = connections.resolve(connection, model, provider)
     except MethodError as exc:
@@ -331,10 +333,16 @@ async def run(
     sess = workspace.session(ws, target.id) if design_id else None
     side: asyncio.Queue = asyncio.Queue()
     live = runs.register(run_id, interactive, side.put_nowait)
-    system = system_prompt(vision, mode, interactive)
+    policy = netpolicy.for_request(a, web)
+    provider_search = method.runtime == "litellm" and policy.web and _provider_search(target)
+    tools: agent_tools.Context | None = None
     resumed = False
 
     try:
+        tools = await agent_tools.open_context(run_id, ws, policy, vision, a, provider_search=provider_search)
+        system = system_prompt(vision, mode, interactive) + "\n\n" + agent_tools.instructions(tools, method.runtime == "cli:claude")
+        yield {"type": "workspace", "shell": tools.shell, "web": policy.mode, "pypi": policy.pypi,
+               "search": "provider" if provider_search else ("searxng" if tools.searxng_url else ("claude" if method.runtime == "cli:claude" and policy.web else None))}
         if method.runtime == "cli:claude":
             from . import claude_runtime
 
@@ -344,6 +352,7 @@ async def run(
             loop = claude_runtime.design_loop(
                 target.id, run_id, model, system, text, vision, a["max_iterations"], state, mode,
                 images=_reference_images(ref, vision), workdir=str(workspace.path(ws)), resume=sid, interactive=interactive,
+                tools=tools,
             )
         elif method.runtime == "sdk:copilot":
             from . import copilot
@@ -354,13 +363,14 @@ async def run(
                 target.id, connections.values(target.connection)["token"], run_id, model, system, text, vision,
                 a["max_iterations"], state, mode, images=_reference_images(ref, vision), workdir=str(workspace.path(ws)),
                 resume=sid, resume_text=_resume_text(design_id, current_code, prompt, sess, ref, vision) if sid else None,
-                interactive=interactive,
+                interactive=interactive, tools=tools,
             )
         else:
             earlier = workspace.load_transcript(ws, target.id) if sess and sess["runtime"] == "litellm" else None
             resumed = bool(earlier)
             loop = _litellm_loop(target, run_id, design_id, current_code, prompt, vision, state, mode, ref,
-                                 interactive=interactive, earlier=earlier, sess=sess)
+                                 interactive=interactive, earlier=earlier, sess=sess, tools=tools, system=system,
+                                 provider_search=provider_search)
         async for ev in _merge(loop, side):
             yield ev
         if method.billing == "subscription" and method.runtime != "cli:claude":
@@ -435,6 +445,18 @@ async def run(
                "manage_url": getattr(exc, "manage_url", None)}
     finally:
         runs.unregister(run_id)
+        agent_tools.close_context(tools)
+
+
+def _provider_search(target) -> bool:
+    """Whether the model can search the web on the provider's side (LiteLLM's
+    web_search_options: Anthropic, OpenAI, Gemini, xAI and others)."""
+    try:
+        import litellm
+
+        return bool(litellm.supports_web_search(model=target.kwargs.get("model") or target.model))
+    except Exception:
+        return False
 
 
 _LOOP_DONE = object()
@@ -550,7 +572,8 @@ def hardware_question() -> dict[str, Any]:
 async def _litellm_loop(target, run_id: str, design_id, current_code, prompt: str, vision: bool, state: dict[str, Any],
                         mode: str = "ask", ref: dict[str, Any] | None = None, interactive: bool = False,
                         earlier: list[dict[str, Any]] | None = None,
-                        sess: dict[str, Any] | None = None) -> AsyncIterator[dict[str, Any]]:
+                        sess: dict[str, Any] | None = None, tools: agent_tools.Context | None = None,
+                        system: str | None = None, provider_search: bool = False) -> AsyncIterator[dict[str, Any]]:
     """Buildplate's own tool-calling loop through LiteLLM. earlier is the conversation
     saved by the design's last request on this connection, to continue from."""
     import litellm
@@ -567,7 +590,7 @@ async def _litellm_loop(target, run_id: str, design_id, current_code, prompt: st
         complete = lambda **kw: chatgpt.acompletion(target.id, **kw)  # noqa: E731
     a = store.get()["agent"]
     totals = state["totals"]
-    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt(vision, mode, interactive)}]
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system or system_prompt(vision, mode, interactive)}]
     if earlier:
         messages += earlier
         text = _resume_text(design_id, current_code, prompt, sess or {}, ref, vision)
@@ -580,7 +603,10 @@ async def _litellm_loop(target, run_id: str, design_id, current_code, prompt: st
         messages += _history(design_id, current_code, prompt, ref, vision)
     state["transcript"] = messages
     tool_mode = True
+    ctx = tools
     tools = TOOLS + [LIST_PARTS_TOOL, UPDATE_PROGRESS_TOOL] + ([ASK_USER_TOOL] if interactive else [])
+    if ctx is not None:
+        tools += agent_tools.tool_defs(ctx)
 
     cache = method.runtime == "litellm" and _wants_cache_control(method, model)
     pinned = len(messages)  # system prompt + earlier conversation: never compacted, so it stays cacheable
@@ -597,6 +623,8 @@ async def _litellm_loop(target, run_id: str, design_id, current_code, prompt: st
         if tool_mode:
             call["tools"] = tools
             call["tool_choice"] = "auto"
+        if provider_search:
+            call["web_search_options"] = {"search_context_size": "medium"}  # searched on the provider's side
         try:
             resp = await complete(**call)
         except Exception as exc:  # provider error
@@ -650,7 +678,8 @@ async def _litellm_loop(target, run_id: str, design_id, current_code, prompt: st
                 ],
             }
         )
-        images: list[str] = []
+        images: list[str] = []  # the newest design preview
+        pictures: list[str] = []  # pictures the workspace tools opened (downloads, renders, attachments)
         for c in calls:
             try:
                 args = json.loads(c.function.arguments or "{}")
@@ -658,7 +687,7 @@ async def _litellm_loop(target, run_id: str, design_id, current_code, prompt: st
                 args = {}
             code = args.get("code", "")
             name = c.function.name
-            yield {"type": "tool", "name": name}
+            yield {"type": "tool", "name": name, "detail": agent_tools.describe(name, args)}
             if name == "list_parts":
                 found = parts.search_for_agent(str(args.get("query") or ""), str(args.get("category") or ""))
                 messages.append({"role": "tool", "tool_call_id": c.id, "content": found})
@@ -669,6 +698,13 @@ async def _litellm_loop(target, run_id: str, design_id, current_code, prompt: st
             if name == "ask_user":
                 answer = await runs.ask(run_id, args.get("questions"))
                 messages.append({"role": "tool", "tool_call_id": c.id, "content": answer})
+                continue
+            if ctx is not None and name in agent_tools.NAMES:
+                out = await agent_tools.call(ctx, name, args)
+                messages.append({"role": "tool", "tool_call_id": c.id, "content": runs.with_messages(run_id, out)})
+                if ctx.images and vision:
+                    pictures += ctx.images[-2:]
+                ctx.images.clear()
                 continue
             if not code:
                 messages.append({"role": "tool", "tool_call_id": c.id, "content": "Error: 'code' is required."})
@@ -695,6 +731,10 @@ async def _litellm_loop(target, run_id: str, design_id, current_code, prompt: st
         if images:
             content: list[dict[str, Any]] = [{"type": "text", "text": "Preview render (ISO, FRONT, RIGHT, TOP):"}]
             content += [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b}"}} for b in images[-1:]]
+            messages.append({"role": "user", "content": content})
+        if pictures:
+            content = [{"type": "text", "text": "Pictures from your last tool calls:"}]
+            content += [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b}"}} for b in pictures[-3:]]
             messages.append({"role": "user", "content": content})
     if state["final"] is None and state["last_good"]:
         state["final"] = {"code": state["last_good"]["code"], "title": "", "summary": "Stopped at the step limit; saved the last design that rendered."}

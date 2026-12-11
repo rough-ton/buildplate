@@ -195,11 +195,12 @@ def test_design_request_through_copilot(env):
     assert any(e["type"] == "assistant" and "20 mm block" in e["text"] for e in events)
     kw = env.fake.session.kw
     assert kw["model"] == "claude-sonnet-4.5"
-    names = ["check_design", "submit_design", "list_parts", "update_progress", "ask_user"]
+    # Buildplate's tools, then the workspace tools (no shell without a sandbox; no search without SearXNG)
+    names = ["check_design", "submit_design", "list_parts", "update_progress", "ask_user", "read_file", "write_file", "edit_file", "web_fetch"]
     assert kw["available_tools"] == [f"custom:{n}" for n in names]
     assert [t.name for t in kw["tools"]] == names
-    assert [t.is_terminal for t in kw["tools"]] == [False, True, False, False, False] and all(t.skip_permission for t in kw["tools"])
-    assert kw["system_message"]["mode"] == "append" and "Use only Buildplate's tools" in kw["system_message"]["content"]
+    assert [t.name for t in kw["tools"] if t.is_terminal] == ["submit_design"] and all(t.skip_permission for t in kw["tools"])
+    assert kw["system_message"]["mode"] == "append" and "working folder" in kw["system_message"]["content"]
     assert "Do not ask the user questions" not in kw["system_message"]["content"]
     assert kw["working_directory"].startswith(str(env.tmp / "workspaces"))
     assert "a 20 mm block" in env.fake.prompts[0]

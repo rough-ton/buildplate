@@ -35,6 +35,9 @@ model, or your Claude, ChatGPT or Copilot plan.
 - **A design loop that checks its own work.** The agent renders every draft, validates it
   (watertight, on the bed, inside your build volume) and, with vision-capable models,
   reviews a four-view preview before saving.
+- **An agent that researches and remembers.** Each design has its own working folder where
+  the agent can run scripts in a sandbox, look up datasheets and dimensions on the web, and ask
+  you a question when a choice matters. Follow-ups continue where it left off.
 - **Bring any model.** Claude, OpenAI, Gemini, OpenRouter (with one-click sign-in), xAI, Mistral,
   Groq, DeepSeek, Ollama, LM Studio, vLLM and other OpenAI-compatible servers, or your own cloud
   account on Amazon Bedrock, Google Vertex AI, Azure OpenAI or Microsoft Foundry. Add several
