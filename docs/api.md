@@ -40,7 +40,7 @@ Event types, in order of appearance:
 | `code` | `code` |
 | `check` | `ok`, `stats` or `error` |
 | `preview` | `image` (base64 PNG) |
-| `done` | `design_id`, `version`, `title`, `code`, `summary`, `stats`, `params`, `totals`, `resumed` (whether it continued the design's saved agent session) |
+| `done` | `design_id`, `version`, `title`, `code`, `summary`, `stats`, `params`, `totals`, `resumed` (whether it continued the design's saved agent session), `kind` (`scad`, or `mesh` when the agent saved a model file; `code` is then empty), `files`, `license_note` |
 | `error` | `message`, `totals`; `kind` is `reference` when the request was refused before running because of its reference file (a picture for a model without vision, or a missing file) |
 
 The stream sends an empty line every 20 seconds while nothing else happens (for example while a question waits), so proxies don't close it. Skip empty lines.
@@ -82,17 +82,18 @@ Returns `id`, `name`, `kind` (`image`, `mesh`, `scad` or `gcode`), `kind_label`,
 | `GET /api/designs` | Search designs. `q` is free text plus optional qualifiers (see [search syntax](using-studio.md#library-and-search)). Filters: `tags` (comma-separated, all required), `provider`, `model`, `source`, `printer`, `min_size`, `max_size` (largest dimension in mm), `after`, `before` (`YYYY-MM-DD`), `sort` (`relevance`, `updated`, `created`, `title`, `largest`, `smallest`), `limit`. Each design includes `tags`; who made its current version (`origin`: `agent`, `manual` or `mcp`, plus `provider`, `model` and, for MCP saves, `client`); `run` with that version's tokens and cost (null when no Buildplate run produced it); and every `models` entry used across its versions |
 | `GET /api/designs/facets` | Tags, provider/model pairs, sources and printers present in the library, with design counts |
 | `POST /api/designs` | Create from code: `{code, title, tags?}` |
-| `GET /api/designs/{id}` | Design with versions (each with `origin`, `provider`, `model`, `client` and `run` usage), messages, tags, latest code and parameters |
+| `GET /api/designs/{id}` | Design with versions (each with `origin`, `provider`, `model`, `client`, `run` usage and `kind`), messages, tags, latest code and parameters. For a version saved as a model file (`kind: "mesh"`), also `files` (each with `role`: `model`, `view` or `recipe`, and a `url`), `view_url` (an STL of every part as placed), `recipe`, `recipe_text`, `attribution` and `license_note` |
 | `PATCH /api/designs/{id}` | Rename: `{title}` |
 | `DELETE /api/designs/{id}` | Delete with all versions |
 | `GET /api/designs/{id}/tags` | The design's tags |
 | `PUT /api/designs/{id}/tags` | Replace tags: `{tags: [...]}`. Tags are lowercased, at most 30 per design |
 | `POST /api/designs/{id}/tags` | Add tags: `{tags: [...]}` |
 | `DELETE /api/designs/{id}/tags/{tag}` | Remove one tag |
-| `GET /api/designs/{id}/versions/{v}` | One version, with `params` and the saved `param_values` |
+| `GET /api/designs/{id}/versions/{v}` | One version, with `params`, the saved `param_values`, and for a model-file version the same fields as above |
+| `GET /api/designs/{id}/versions/{v}/files/{name}` | A file stored with a model-file version (`model.3mf` or `model.stl`, `view.stl`, `recipe.py`) |
 | `PUT /api/designs/{id}/versions/{v}/params` | Save the parameter values tuned in Studio: `{values: {name: value}}`. Names the code doesn't declare are dropped; `{}` clears them |
 | `POST /api/designs/{id}/versions` | Save code as a new version: `{code, summary?}` |
-| `GET /api/designs/{id}/download?format=stl\|3mf\|scad\|png&version=&params=` | Download; `params` is URL-encoded JSON of overrides. Without it, the version's saved `param_values` are used (except for `scad`) |
+| `GET /api/designs/{id}/download?format=stl\|3mf\|scad\|png&version=&params=` | Download; `params` is URL-encoded JSON of overrides. Without it, the version's saved `param_values` are used (except for `scad`). For a model-file version: `3mf` is the stored project, `stl` every part as one mesh, `recipe` (or `scad`) the recipe script |
 
 ## Parts inventory
 
