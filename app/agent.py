@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import re
 import time
 from typing import Any, AsyncIterator
 
-from . import connections, db, openscad, parts, providers
+from . import connections, db, openscad, parts, providers, runs, workspace
 from . import reference as references
 from .auth_methods import MethodError
 from .settings import store
@@ -101,7 +102,18 @@ TOOLS = [
 ]
 
 
-def system_prompt(vision: bool, hardware_mode: str | None = None) -> str:
+ASK_USER_TOOL = {"type": "function", "function": {
+    "name": "ask_user", "description": runs.ASK_USER_DESCRIPTION, "parameters": runs.ASK_USER_SCHEMA}}
+UPDATE_PROGRESS_TOOL = {"type": "function", "function": {
+    "name": "update_progress", "description": runs.UPDATE_PROGRESS_DESCRIPTION, "parameters": runs.UPDATE_PROGRESS_SCHEMA}}
+
+
+def run_tool_names(interactive: bool) -> tuple[str, ...]:
+    """Every tool a design run offers, by name, in every runtime."""
+    return ("check_design", "submit_design", "list_parts", "update_progress") + (("ask_user",) if interactive else ())
+
+
+def system_prompt(vision: bool, hardware_mode: str | None = None, interactive: bool = False) -> str:
     s = store.get()
     p = s["printer"]
     libs = ", ".join(lib["name"] for lib in openscad.list_libraries()) or "none"
@@ -140,6 +152,18 @@ def system_prompt(vision: bool, hardware_mode: str | None = None) -> str:
         "3. Fix any errors, warnings or geometry that does not match the request, then check again.",
         "4. When it is correct, call submit_design with the final code, a short title, a brief summary and a few tags.",
         "Keep prose to a minimum; spend effort on getting the geometry right.",
+        "",
+        "Working with the user:",
+        ("- If the request is ambiguous and a wrong guess would be expensive to redo, call ask_user once with up to"
+         " four multiple-choice questions before that step. Otherwise state your assumptions briefly and keep going."
+         if interactive else
+         "- The user can't be asked questions during this request: make sensible assumptions and state them briefly"
+         " in the summary."),
+        "- For a request with several distinct steps, call update_progress with a short checklist and keep it current.",
+        "- The user may send messages while you work; they arrive with tool results. Follow them: they can change"
+        " the requirements.",
+        "- In the summary, list any hardware the user needs to change: screw lengths, cable lengths, parts no"
+        " longer needed.",
     ]
     if hardware_mode:
         lines += ["", parts.mode_instructions(hardware_mode)]
@@ -215,6 +239,24 @@ def _prompt_text(design_id: str | None, current_code: str | None, prompt: str,
     return "Earlier conversation about this design:\n" + "\n\n".join(lines) + "\n\n" + text
 
 
+def _resume_text(design_id: str | None, current_code: str | None, prompt: str, sess: dict[str, Any],
+                 ref: dict[str, Any] | None = None, vision: bool = False) -> str:
+    """The next message in a continued session. The session already holds the earlier
+    conversation and the code it wrote; the current code is only sent again when it
+    has changed since (an edit in Studio, or a version made elsewhere)."""
+    if current_code is None and design_id:
+        v = db.get_version(design_id)
+        current_code = v["scad"] if v else None
+    if current_code and workspace.code_hash(current_code) != sess.get("code_hash"):
+        text = ("The design code has changed since your last turn. Current code:\n```openscad\n" + current_code.strip()
+                + "\n```\n\n" + f"Requested change: {prompt}\n\nModify the existing design rather than starting over unless asked.")
+    else:
+        text = f"Requested change: {prompt}\n\nModify the design you last submitted rather than starting over unless asked."
+    if ref:
+        text += "\n\n" + references.prompt_text(ref, bool(vision and ref.get("image_b64")))
+    return text
+
+
 def _reference_images(ref: dict[str, Any] | None, vision: bool) -> list[str]:
     """Base64 PNGs to send with a single-message prompt."""
     return [ref["image_b64"]] if ref and vision and ref.get("image_b64") else []
@@ -265,9 +307,11 @@ async def run(
             "or describe the part in words. (Image previews can also be turned off in Settings > Design agent.)")}
         return
     run_id = db.start_run(design_id, prompt, provider, model, source, target.id, method.id, method.billing)
+    interactive = source == "studio"
     yield {
         "type": "run", "run_id": run_id, "provider": provider, "model": model, "vision": vision, "design_id": design_id,
         "connection": target.id, "connection_label": target.connection["label"], "billing": method.billing,
+        "interactive": interactive,
     }
     if ref:
         yield {"type": "reference", "reference": references.public(ref), "image_sent": bool(vision and ref.get("image_b64"))}
@@ -278,27 +322,46 @@ async def run(
     totals["cost_usd"] = 0.0
     totals["cost_known"] = True
     totals["billing"] = method.billing
-    state: dict[str, Any] = {"final": None, "last_good": None, "totals": totals}
+    state: dict[str, Any] = {"final": None, "last_good": None, "totals": totals, "session_id": None, "transcript": None}
+
+    # The design's working folder, and the session a follow-up on this connection continues.
+    ws = workspace.for_run(design_id)
+    if ref:
+        workspace.add_attachment(ws, ref)
+    sess = workspace.session(ws, target.id) if design_id else None
+    side: asyncio.Queue = asyncio.Queue()
+    live = runs.register(run_id, interactive, side.put_nowait)
+    system = system_prompt(vision, mode, interactive)
+    resumed = False
 
     try:
         if method.runtime == "cli:claude":
             from . import claude_runtime
 
+            sid = sess["session_id"] if sess and sess["runtime"] == "claude" and claude_runtime.session_exists(target.id, sess["session_id"]) else None
+            resumed = bool(sid)
+            text = _resume_text(design_id, current_code, prompt, sess, ref, vision) if sid else _prompt_text(design_id, current_code, prompt, ref, vision)
             loop = claude_runtime.design_loop(
-                target.id, run_id, model, system_prompt(vision, mode), _prompt_text(design_id, current_code, prompt, ref, vision),
-                vision, a["max_iterations"], state, mode, images=_reference_images(ref, vision),
+                target.id, run_id, model, system, text, vision, a["max_iterations"], state, mode,
+                images=_reference_images(ref, vision), workdir=str(workspace.path(ws)), resume=sid, interactive=interactive,
             )
         elif method.runtime == "sdk:copilot":
             from . import copilot
 
+            sid = sess["session_id"] if sess and sess["runtime"] == "copilot" else None
+            text = _prompt_text(design_id, current_code, prompt, ref, vision)
             loop = copilot.design_loop(
-                target.id, connections.values(target.connection)["token"], run_id, model, system_prompt(vision, mode),
-                _prompt_text(design_id, current_code, prompt, ref, vision), vision, a["max_iterations"], state, mode,
-                images=_reference_images(ref, vision),
+                target.id, connections.values(target.connection)["token"], run_id, model, system, text, vision,
+                a["max_iterations"], state, mode, images=_reference_images(ref, vision), workdir=str(workspace.path(ws)),
+                resume=sid, resume_text=_resume_text(design_id, current_code, prompt, sess, ref, vision) if sid else None,
+                interactive=interactive,
             )
         else:
-            loop = _litellm_loop(target, run_id, design_id, current_code, prompt, vision, state, mode, ref)
-        async for ev in loop:
+            earlier = workspace.load_transcript(ws, target.id) if sess and sess["runtime"] == "litellm" else None
+            resumed = bool(earlier)
+            loop = _litellm_loop(target, run_id, design_id, current_code, prompt, vision, state, mode, ref,
+                                 interactive=interactive, earlier=earlier, sess=sess)
+        async for ev in _merge(loop, side):
             yield ev
         if method.billing == "subscription" and method.runtime != "cli:claude":
             # plan requests cost nothing extra; keep the API-price estimate on the run
@@ -329,8 +392,14 @@ async def run(
             # only tag untagged designs, so the agent never overrides tags the user chose
             tags = db.set_tags(design_id, [str(t) for t in suggested[:5]])
         db.add_message(design_id, "user", prompt, run_id, references.public(ref) if ref else None)
+        _save_interjections(design_id, run_id, live)
         db.add_message(design_id, "assistant", final.get("summary") or "Updated the design.", run_id)
+        workspace.link(design_id, ws)
+        workspace.save_design(ws, final["code"])
+        _save_session(ws, target.id, method.runtime, state, final["code"])
         db.finish_run(run_id, "ok", design_id=design_id)
+        for ev in _drain(side, live):
+            yield ev
         yield {
             "type": "done",
             "run_id": run_id,
@@ -346,8 +415,9 @@ async def run(
             "stats": stats,
             "params": openscad.parse_parameters(final["code"]),
             "totals": totals,
+            "resumed": resumed,
         }
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, GeneratorExit):  # stopped, or Studio went away (the stream was closed)
         db.finish_run(run_id, "cancelled", design_id=design_id)
         raise
     except Exception as exc:
@@ -355,9 +425,106 @@ async def run(
         conn_state = getattr(exc, "connection_state", None)
         if conn_state:
             connections.mark(target.id, conn_state, str(exc))
+        if conn_state is None and state.get("session_id"):
+            # keep the session's context for the next try, with the code it last saw unchanged
+            _save_session(ws, target.id, method.runtime, state, sess["code_hash"] if sess else None, hashed=True)
+        for ev in _drain(side, live):
+            yield ev
         message = str(exc) if method.runtime != "litellm" else _friendly(exc)
         yield {"type": "error", "message": message, "run_id": run_id, "totals": totals,
                "manage_url": getattr(exc, "manage_url", None)}
+    finally:
+        runs.unregister(run_id)
+
+
+_LOOP_DONE = object()
+
+
+async def _merge(loop: AsyncIterator[dict[str, Any]], side: asyncio.Queue) -> AsyncIterator[dict[str, Any]]:
+    """The runtime's events, plus those a tool emits while the runtime is waiting on it
+    (an ask_user question, a progress checklist). The runtime runs in its own task so a
+    tool that blocks (waiting for the user's answer) cannot hold up its own question."""
+    async def pump() -> None:
+        try:
+            async for ev in loop:
+                await side.put(ev)
+        except BaseException as exc:  # noqa: BLE001 - handed to the consumer below
+            await side.put((_LOOP_DONE, exc))
+            return
+        await side.put((_LOOP_DONE, None))
+
+    task = asyncio.create_task(pump())
+    try:
+        while True:
+            ev = await side.get()
+            if isinstance(ev, tuple) and ev and ev[0] is _LOOP_DONE:
+                if ev[1] is not None:
+                    raise ev[1]
+                return
+            yield ev
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+
+
+def _drain(side: asyncio.Queue, live: runs.LiveRun) -> list[dict[str, Any]]:
+    """Events still queued when the run ends, plus messages the agent never saw: Studio
+    sends those as the next request."""
+    out = []
+    while not side.empty():
+        ev = side.get_nowait()
+        if isinstance(ev, dict):
+            out.append(ev)
+    if live.inbox:
+        out.append({"type": "undelivered", "messages": list(live.inbox)})
+        live.inbox.clear()
+    return out
+
+
+def _save_interjections(design_id: str, run_id: str, live: runs.LiveRun) -> None:
+    """Keep what the user said during the run in the design's chat history."""
+    for m in live.history:
+        db.add_message(design_id, "user", m, run_id)
+
+
+def _save_session(ws: str, connection_id: str, runtime: str, state: dict[str, Any], code: str | None,
+                  hashed: bool = False) -> None:
+    if runtime == "cli:claude" or runtime == "sdk:copilot":
+        if state.get("session_id"):
+            kind = "claude" if runtime == "cli:claude" else "copilot"
+            if hashed:
+                db.save_session(ws, connection_id, kind, state["session_id"], code or "")
+            else:
+                workspace.save_session(ws, connection_id, kind, state["session_id"], code)
+    elif state.get("transcript") and not hashed:
+        workspace.save_transcript(ws, connection_id, _closed_transcript(state["transcript"]), code)
+
+
+def _closed_transcript(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A finished LiteLLM run's conversation, ready to continue: earlier revisions
+    compacted, the system prompt left out (it is rebuilt each request), and every tool
+    call answered, since providers reject a conversation with an unanswered call."""
+    msgs = [dict(m) for m in messages[1:]]
+    _compact(msgs, 0)
+    out: list[dict[str, Any]] = []
+    for i, m in enumerate(msgs):
+        out.append(m)
+        if m["role"] != "assistant" or not m.get("tool_calls"):
+            continue
+        answered = {x.get("tool_call_id") for x in msgs[i + 1:] if x["role"] == "tool"}
+        for tc in m["tool_calls"]:
+            if tc["id"] not in answered:
+                done = tc["function"]["name"] == "submit_design"
+                out.append({"role": "tool", "tool_call_id": tc["id"], "content": "Saved." if done else "(not run)"})
+    # tool results must directly follow their call: move any answers the loop added later
+    fixed: list[dict[str, Any]] = []
+    for m in out:
+        if m["role"] == "tool" and fixed and fixed[-1]["role"] not in ("assistant", "tool"):
+            continue
+        fixed.append(m)
+    return fixed
 
 
 def hardware_question() -> dict[str, Any]:
@@ -381,8 +548,11 @@ def hardware_question() -> dict[str, Any]:
 
 
 async def _litellm_loop(target, run_id: str, design_id, current_code, prompt: str, vision: bool, state: dict[str, Any],
-                        mode: str = "ask", ref: dict[str, Any] | None = None) -> AsyncIterator[dict[str, Any]]:
-    """Buildplate's own tool-calling loop through LiteLLM."""
+                        mode: str = "ask", ref: dict[str, Any] | None = None, interactive: bool = False,
+                        earlier: list[dict[str, Any]] | None = None,
+                        sess: dict[str, Any] | None = None) -> AsyncIterator[dict[str, Any]]:
+    """Buildplate's own tool-calling loop through LiteLLM. earlier is the conversation
+    saved by the design's last request on this connection, to continue from."""
     import litellm
 
     litellm.suppress_debug_info = True
@@ -397,16 +567,29 @@ async def _litellm_loop(target, run_id: str, design_id, current_code, prompt: st
         complete = lambda **kw: chatgpt.acompletion(target.id, **kw)  # noqa: E731
     a = store.get()["agent"]
     totals = state["totals"]
-    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt(vision, mode)}]
-    messages += _history(design_id, current_code, prompt, ref, vision)
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt(vision, mode, interactive)}]
+    if earlier:
+        messages += earlier
+        text = _resume_text(design_id, current_code, prompt, sess or {}, ref, vision)
+        image = vision and ref and ref.get("image_b64")
+        messages.append({"role": "user", "content": [
+            {"type": "text", "text": text},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{ref['image_b64']}"}},
+        ]} if image else {"role": "user", "content": text})
+    else:
+        messages += _history(design_id, current_code, prompt, ref, vision)
+    state["transcript"] = messages
     tool_mode = True
-    tools = TOOLS + [LIST_PARTS_TOOL]
+    tools = TOOLS + [LIST_PARTS_TOOL, UPDATE_PROGRESS_TOOL] + ([ASK_USER_TOOL] if interactive else [])
 
     cache = method.runtime == "litellm" and _wants_cache_control(method, model)
     pinned = len(messages)  # system prompt + earlier conversation: never compacted, so it stays cacheable
 
     for step in range(1, a["max_iterations"] + 1):
         yield {"type": "status", "message": f"Thinking (step {step} of {a['max_iterations']})"}
+        said = runs.take_messages(run_id)
+        if said:
+            messages.append({"role": "user", "content": runs.message_note(said).strip()})
         t0 = time.time()
         _compact(messages, pinned)
         sent = _with_cache_control(messages, pinned) if cache else messages
@@ -420,6 +603,7 @@ async def _litellm_loop(target, run_id: str, design_id, current_code, prompt: st
             msg = str(exc)
             if tool_mode and re.search(r"tool|function", msg, re.I) and step == 1:
                 tool_mode = False
+                state["transcript"] = None  # a text-mode conversation can't be continued with tools
                 messages[0]["content"] += TEXT_MODE_SUFFIX
                 yield {"type": "status", "message": "Model has no tool support; switching to text mode"}
                 continue
@@ -478,6 +662,13 @@ async def _litellm_loop(target, run_id: str, design_id, current_code, prompt: st
             if name == "list_parts":
                 found = parts.search_for_agent(str(args.get("query") or ""), str(args.get("category") or ""))
                 messages.append({"role": "tool", "tool_call_id": c.id, "content": found})
+                continue
+            if name == "update_progress":
+                messages.append({"role": "tool", "tool_call_id": c.id, "content": runs.progress(run_id, args.get("steps"))})
+                continue
+            if name == "ask_user":
+                answer = await runs.ask(run_id, args.get("questions"))
+                messages.append({"role": "tool", "tool_call_id": c.id, "content": answer})
                 continue
             if not code:
                 messages.append({"role": "tool", "tool_call_id": c.id, "content": "Error: 'code' is required."})

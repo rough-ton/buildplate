@@ -54,7 +54,9 @@ The MCP bearer token is not enough. Without a password, connections can still be
 - Adding, changing, signing in or out of a Claude plan connection needs a web UI password and a signed-in session. Unlike other connections, a request from the server itself is not enough.
 - Sign-in uses a browser terminal over a WebSocket. It needs that session and a same-origin browser, and only runs `claude auth login` or `claude auth logout`: never a shell or the interactive Claude Code app. It closes after 10 minutes without activity.
 - Claude Code keeps its own credentials in `/data/claude-code/<connection>` (mode 700). Buildplate does not read them.
-- Each request runs Claude Code with no built-in tools (`--tools ""`, `--restricted`), only Buildplate's MCP server (`--strict-mcp-config`), in an empty temporary folder, with a minimal environment that excludes `ANTHROPIC_*`, cloud-provider and token variables.
+- Each request runs Claude Code with no built-in tools (`--tools ""`, `--restricted`), only Buildplate's MCP server (`--strict-mcp-config`), in the design's own working folder under `/data/workspaces`, with a minimal environment that excludes `ANTHROPIC_*`, cloud-provider and token variables. With no file tools, Claude Code can't read or change that folder's contents; Buildplate does that itself.
+- Claude Code saves each design's session in the connection's own folder (`/data/claude-code/<connection>/projects`), so a follow-up can resume it. Signing out or removing the connection makes those sessions unusable, and Buildplate then starts a new session from the chat history.
+- The run's MCP settings file, which carries the run token, is written to a private temporary folder outside the working folder and removed when the request ends.
 - Claude Code reaches Buildplate's tools at `/mcp-run`, which accepts only loopback requests carrying the request's one-time token. The token stops working when the request ends.
 - Claude Code is downloaded from Anthropic's release bucket and verified against the SHA-256 in Anthropic's release manifest before it is used. Its self-updater is turned off so the pinned version stays in place.
 
@@ -62,8 +64,14 @@ The MCP bearer token is not enough. Without a password, connections can still be
 
 - Adding or changing a Copilot plan connection needs a web UI password and a signed-in session, even from the server itself.
 - The GitHub token is stored encrypted in `settings.json` like other keys. Buildplate asks for a fine-grained token with only the **Copilot requests** permission and rejects classic `ghp_` tokens.
-- Each request runs GitHub's Copilot runtime through the Copilot SDK in its isolated ("empty") mode, with an allowlist of only Buildplate's `check_design`, `list_parts` and `submit_design`. It has no shell, file or web tools, runs in an empty temporary folder, and gets a minimal environment with its own home folder (`/data/copilot/<connection>`) and none of the server's `GH_TOKEN`, `GITHUB_TOKEN` or other variables. Tool permission requests are refused.
+- Each request runs GitHub's Copilot runtime through the Copilot SDK in its isolated ("empty") mode, with an allowlist of only Buildplate's `check_design`, `list_parts`, `submit_design`, `update_progress` and (for Studio requests) `ask_user`. It has no shell, file or web tools, runs in the design's working folder (its session is kept in `/data/copilot/<connection>` so follow-ups can resume it), and gets a minimal environment with its own home folder (`/data/copilot/<connection>`) and none of the server's `GH_TOKEN`, `GITHUB_TOKEN` or other variables. Tool permission requests are refused.
 - The runtime is downloaded by the SDK from GitHub's `github/copilot-cli` releases into `/data/tools/copilot` and verified against GitHub's published SHA-256 sums before it is used. The SDK version (and so the runtime version) is pinned in `requirements.txt`.
+
+## Questions and messages during a request
+
+- `POST /api/runs/{run_id}/answer` and `/message` need the same sign-in as the rest of `/api`. Run ids are random and only work while the request runs.
+- Questions and messages only reach the request they belong to, and only requests started from Studio (`POST /api/generate`) accept them. Requests made over MCP `generate_design` take neither.
+- Answers and messages are kept in the design's chat history, like the request itself.
 
 ## Update check
 

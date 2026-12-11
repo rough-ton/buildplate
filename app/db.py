@@ -120,6 +120,24 @@ CREATE TABLE IF NOT EXISTS catalog_cache (
     fetched_at REAL NOT NULL,
     PRIMARY KEY (source, ref)
 );
+-- Each design's working folder under /data/workspaces (see workspace.py).
+CREATE TABLE IF NOT EXISTS design_workspaces (
+    design_id TEXT PRIMARY KEY REFERENCES designs(id) ON DELETE CASCADE,
+    workspace TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+-- The agent session a follow-up on the same connection continues: a Claude Code or
+-- Copilot session id, or the LiteLLM transcript file. code_hash is the design code the
+-- session last saw, so a change made in Studio since then is sent with the next request.
+CREATE TABLE IF NOT EXISTS agent_sessions (
+    workspace TEXT NOT NULL,
+    connection_id TEXT NOT NULL,
+    runtime TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    code_hash TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (workspace, connection_id)
+);
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -386,6 +404,9 @@ def rename_design(design_id: str, title: str) -> None:
 
 
 def delete_design(design_id: str) -> None:
+    from . import workspace
+
+    workspace.remove_for_design(design_id)
     with tx() as c:
         c.execute("DELETE FROM designs WHERE id=?", (design_id,))
         c.execute("DELETE FROM design_fts WHERE design_id=?", (design_id,))
@@ -613,6 +634,57 @@ def add_message(design_id: str, role: str, content: str, run_id: str | None = No
             "INSERT INTO messages (design_id, role, content, run_id, created_at, reference) VALUES (?,?,?,?,?,?)",
             (design_id, role, content, run_id, time.time(), json.dumps(reference) if reference else None),
         )
+
+
+# ---- workspaces and agent sessions -------------------------------------------
+def design_workspace(design_id: str | None) -> str | None:
+    if not design_id:
+        return None
+    with tx() as c:
+        r = c.execute("SELECT workspace FROM design_workspaces WHERE design_id=?", (design_id,)).fetchone()
+    return r[0] if r else None
+
+
+def link_workspace(design_id: str, workspace: str) -> None:
+    with tx() as c:
+        c.execute("INSERT OR IGNORE INTO design_workspaces (design_id, workspace, created_at) VALUES (?,?,?)",
+                  (design_id, workspace, time.time()))
+
+
+def linked_workspaces() -> set[str]:
+    with tx() as c:
+        return {r[0] for r in c.execute("SELECT workspace FROM design_workspaces")}
+
+
+def get_session(workspace: str, connection_id: str) -> dict[str, Any] | None:
+    with tx() as c:
+        r = c.execute("SELECT * FROM agent_sessions WHERE workspace=? AND connection_id=?", (workspace, connection_id)).fetchone()
+    return dict(r) if r else None
+
+
+def save_session(workspace: str, connection_id: str, runtime: str, session_id: str, code_hash: str) -> None:
+    with tx() as c:
+        c.execute(
+            "INSERT INTO agent_sessions (workspace, connection_id, runtime, session_id, code_hash, updated_at) "
+            "VALUES (?,?,?,?,?,?) ON CONFLICT(workspace, connection_id) DO UPDATE SET runtime=excluded.runtime, "
+            "session_id=excluded.session_id, code_hash=excluded.code_hash, updated_at=excluded.updated_at",
+            (workspace, connection_id, runtime, session_id, code_hash, time.time()),
+        )
+
+
+def forget_sessions(workspace: str | None = None, connection_id: str | None = None) -> None:
+    """Drop saved sessions for a workspace, a connection, or one pair."""
+    where, args = [], []
+    if workspace:
+        where.append("workspace=?")
+        args.append(workspace)
+    if connection_id:
+        where.append("connection_id=?")
+        args.append(connection_id)
+    if not where:
+        return
+    with tx() as c:
+        c.execute("DELETE FROM agent_sessions WHERE " + " AND ".join(where), args)
 
 
 # ---- usage -----------------------------------------------------------------

@@ -8,8 +8,10 @@ downloads that runtime from GitHub's releases on first use and checks it against
 published SHA-256 sums; Buildplate keeps it in /data/tools/copilot.
 
 Each run uses the SDK's "empty" mode with an allowlist of only Buildplate's own tools
-(check_design, list_parts, submit_design), so Copilot gets no shell, file or web access,
-and nothing from the server's environment, custom instructions or other credentials.
+(check_design, list_parts, submit_design, update_progress and, for Studio requests,
+ask_user), so Copilot gets no shell, file or web access, and nothing from the server's
+environment, custom instructions or other credentials. Runs work in the design's own
+folder, and a follow-up on the same connection resumes the design's Copilot session.
 """
 from __future__ import annotations
 
@@ -22,15 +24,15 @@ import tempfile
 import time
 from typing import Any, AsyncIterator
 
-from . import config, db, providers
+from . import config, db, providers, runs
 from . import parts as parts_lib
 from .auth_methods import MethodError
 
 MANAGE_URL = "https://github.com/settings/copilot/features"
-TOOL_NAMES = ("check_design", "list_parts", "submit_design")
+TOOL_NAMES = ("check_design", "list_parts", "submit_design", "update_progress", "ask_user")
 log = logging.getLogger("buildplate.copilot")
 TOKEN_PREFIXES = ("github_pat_", "gho_", "ghu_")
-RUN_TIMEOUT = 15 * 60  # seconds for one design request
+RUN_TIMEOUT = 15 * 60 + runs.QUESTION_TIMEOUT  # seconds for one design request, with time to answer a question
 _DONE = object()
 
 
@@ -167,9 +169,8 @@ def _friendly(text: str, status: int | None = None, kind: str = "") -> CopilotEr
 # ---- one design request ----------------------------------------------------------------
 SYSTEM_SUFFIX = """
 
-You are running inside Buildplate. Your only tools are check_design, list_parts and submit_design.
-Pass the complete OpenSCAD source every time. Do not ask the user questions; make
-sensible assumptions and state them briefly in the summary."""
+You are running inside Buildplate. Use only Buildplate's tools. Pass the complete OpenSCAD
+source to check_design and submit_design every time."""
 
 _SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
     "check_design": (
@@ -199,6 +200,8 @@ _SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
             "required": ["code", "title", "summary"],
         },
     ),
+    "update_progress": (runs.UPDATE_PROGRESS_DESCRIPTION, runs.UPDATE_PROGRESS_SCHEMA),
+    "ask_user": (runs.ASK_USER_DESCRIPTION, runs.ASK_USER_SCHEMA),
 }
 
 
@@ -240,9 +243,15 @@ async def design_loop(
     state: dict[str, Any],
     hardware_mode: str = "ask",
     images: list[str] | None = None,
+    workdir: str | None = None,
+    resume: str | None = None,
+    resume_text: str | None = None,
+    interactive: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
-    """Run one design request on Copilot, yielding Studio events. On return state["final"]
-    and state["last_good"] hold the outcome; problems are raised as CopilotError."""
+    """Run one design request on Copilot, yielding Studio events. On return state["final"],
+    state["last_good"] and state["session_id"] hold the outcome; problems are raised as
+    CopilotError. resume is a saved session to continue, sent resume_text instead of
+    prompt_text (which carries the earlier conversation for a fresh session)."""
     from . import agent
 
     queue: asyncio.Queue = asyncio.Queue()
@@ -267,6 +276,7 @@ async def design_loop(
             out["last_good"] = {"code": code, "stats": check["stats"]}
         if out["checks"] > max_iterations + 1:
             text += "\n\nThat was the last check allowed for this request. Submit the best version now."
+        text = runs.with_messages(run_id, text)
         binary = [ToolBinaryResult(data=img, mime_type="image/png", type="image", description="Four-view preview")] if img else None
         return ToolResult(text_result_for_llm=text, binary_results_for_llm=binary)
 
@@ -275,7 +285,20 @@ async def design_loop(
 
         out["tools"].append("list_parts")
         put({"type": "tool", "name": "list_parts"})
-        return ToolResult(text_result_for_llm=parts_lib.search_for_agent(str(args.get("query") or ""), str(args.get("category") or "")))
+        found = parts_lib.search_for_agent(str(args.get("query") or ""), str(args.get("category") or ""))
+        return ToolResult(text_result_for_llm=runs.with_messages(run_id, found))
+
+    async def update_progress(args: dict[str, Any]) -> Any:
+        from copilot import ToolResult
+
+        return ToolResult(text_result_for_llm=runs.progress(run_id, args.get("steps")))
+
+    async def ask_user(args: dict[str, Any]) -> Any:
+        from copilot import ToolResult
+
+        out["tools"].append("ask_user")
+        put({"type": "tool", "name": "ask_user"})
+        return ToolResult(text_result_for_llm=await runs.ask(run_id, args.get("questions")))
 
     async def submit_design(args: dict[str, Any]) -> Any:
         from copilot import ToolResult
@@ -290,7 +313,8 @@ async def design_loop(
         if not check["ok"]:
             return ToolResult(text_result_for_llm="Not saved, fix these problems first.\n" + text, result_type="failure")
         out["last_good"] = {"code": code, "stats": check["stats"]}
-        problem = parts_lib.check_submission(hardware_mode, args.get("parts") or [], str(args.get("hardware_note") or ""))
+        problem = (parts_lib.check_submission(hardware_mode, args.get("parts") or [], str(args.get("hardware_note") or ""))
+                   or runs.hold_submit(run_id))
         if problem:
             return ToolResult(text_result_for_llm=problem, result_type="failure")
         out["final"] = {
@@ -300,7 +324,11 @@ async def design_loop(
         }
         return ToolResult(text_result_for_llm="Saved. The task is complete.")
 
-    handlers = {"check_design": check_design, "list_parts": list_parts, "submit_design": submit_design}
+    handlers = {"check_design": check_design, "list_parts": list_parts, "submit_design": submit_design,
+                "update_progress": update_progress, "ask_user": ask_user}
+    from .agent import run_tool_names
+
+    names = run_tool_names(interactive)
 
     def make_tool(name: str) -> Any:
         from copilot import Tool, ToolResult
@@ -354,20 +382,31 @@ async def design_loop(
 
         return PermissionDecisionReject(feedback="Only Buildplate's design tools are available.")
 
-    workdir = tempfile.mkdtemp(prefix="bp-run-", dir=str(config.CACHE_DIR))
-    os.chmod(workdir, 0o700)
+    temp = workdir is None
+    if workdir is None:
+        workdir = tempfile.mkdtemp(prefix="bp-run-", dir=str(config.CACHE_DIR))
+        os.chmod(workdir, 0o700)
     put({"type": "status", "message": "Starting Copilot"})
     client = None
     session = None
     task: asyncio.Task | None = None
     try:
         client = await _client(token, connection_id, workdir)
-        session = await client.create_session(
+        options = dict(
             on_permission_request=deny, model=model, client_name="Buildplate",
             system_message={"mode": "append", "content": system + SYSTEM_SUFFIX},
-            tools=[make_tool(n) for n in TOOL_NAMES], available_tools=[f"custom:{n}" for n in TOOL_NAMES],
+            tools=[make_tool(n) for n in names], available_tools=[f"custom:{n}" for n in names],
             working_directory=workdir, streaming=False,
         )
+        if resume:
+            try:
+                session = await client.resume_session(resume, **options)
+                prompt_text = resume_text or prompt_text
+            except Exception:  # the saved session is gone: start a new one with the chat history
+                log.info("Copilot session %s could not be resumed; starting a new one", resume)
+        if session is None:
+            session = await client.create_session(**options)
+        state["session_id"] = getattr(session, "session_id", None)
         session.on(on_event)
         put({"type": "status", "message": f"Copilot is working ({model})"})
 
@@ -408,7 +447,8 @@ async def design_loop(
         if client is not None:
             with contextlib.suppress(Exception):
                 await client.stop()
-        shutil.rmtree(workdir, ignore_errors=True)
+        if temp:
+            shutil.rmtree(workdir, ignore_errors=True)
         state["final"], state["last_good"] = out["final"], out["last_good"]
 
     if out["final"] is None and not out["last_good"] and out["error"] is not None:

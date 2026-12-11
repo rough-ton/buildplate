@@ -122,14 +122,17 @@ Settings files from before connections existed are converted automatically on fi
 ├── .secret            encryption key (keep it with your backups)
 ├── buildplate.db       designs, versions, conversations, usage (SQLite)
 ├── cache/             rendered STL, 3MF and PNG files (safe to delete)
+├── workspaces/        one working folder per design: attached files, design.scad and the agent's saved conversation
 ├── designs/           reserved for exports
 ├── libraries/         your own OpenSCAD libraries
 ├── tools/claude-code/ Claude Code, installed when you add a Claude plan connection
 ├── tools/copilot/     GitHub's Copilot runtime, downloaded when you add a Copilot plan connection
-├── claude-code/       Claude Code's own folder per Claude plan connection, including its sign-in
+├── claude-code/       Claude Code's own folder per Claude plan connection, including its sign-in and saved design sessions
 ├── chatgpt/           ChatGPT plan sign-ins (encrypted)
 └── copilot/           Copilot runtime state per Copilot plan connection (no credentials)
 ```
+
+A design's workspace and saved sessions are removed when you delete the design. Workspaces of first requests that never saved a design are removed a day later.
 
 Backups of the data folder include Claude and ChatGPT plan sign-ins, and `settings.json` holds the encrypted keys and tokens for other connections. Treat them like the credentials they are.
 

@@ -867,8 +867,84 @@ async function Studio(root, [designId]) {
     msgEl.querySelector(".body").replaceWith(box);
   }
 
+  // What the trace shows for each tool call (update_progress shows its checklist instead)
+  const TOOL_LABELS = { check_design: "Checking design", submit_design: "Saving design", list_parts: "Looking up parts", ask_user: "Asking you" };
+
+  // The agent's own questions (ask_user): pick an option per question (or several, or
+  // type one), then send. The run waits for the answer.
+  function askAgent(msgEl, ev) {
+    const picks = ev.questions.map(() => new Set());
+    const typed = ev.questions.map(() => "");
+    const send = h("button", { class: "btn btn-sm btn-primary", disabled: true }, "Send answers");
+    const ready = () => picks.every((p, i) => p.size || typed[i].trim());
+    const box = h("div", { class: "question agent-question", "data-qid": ev.question_id });
+    ev.questions.forEach((q, i) => {
+      const group = h("div", { class: "q-group", role: q.multi_select ? "group" : "radiogroup", "aria-label": q.header || q.question });
+      const buttons = q.options.map((o) => h("button", { class: "q-option", "aria-pressed": "false", onclick: () => {
+        if (!q.multi_select) { picks[i].clear(); buttons.forEach((b) => b.setAttribute("aria-pressed", "false")); }
+        if (picks[i].has(o.label)) picks[i].delete(o.label); else picks[i].add(o.label);
+        buttons.forEach((b, j) => b.setAttribute("aria-pressed", String(picks[i].has(q.options[j].label))));
+        send.disabled = !ready();
+      } }, h("strong", {}, o.label), o.description ? h("span", {}, o.description) : null));
+      const other = h("input", { type: "text", class: "q-other", placeholder: "Or type your own answer", "aria-label": `Your own answer: ${q.question}`, maxlength: 500 });
+      other.addEventListener("input", () => { typed[i] = other.value; send.disabled = !ready(); });
+      group.append(...buttons, other);
+      box.append(h("p", {}, q.header ? h("span", { class: "q-header" }, q.header) : null, q.question,
+        q.multi_select ? h("span", { class: "hint" }, " Pick any.") : null), group);
+    });
+    send.addEventListener("click", async () => {
+      send.disabled = true;
+      const answers = ev.questions.map((q, i) => {
+        const all = [...picks[i], ...(typed[i].trim() ? [typed[i].trim()] : [])];
+        return q.multi_select ? all : (typed[i].trim() || all[0]);
+      });
+      try {
+        await api(`/api/runs/${ev.run_id}/answer`, { method: "POST", json: { question_id: ev.question_id, answers } });
+      } catch (err) {
+        toast(err.message, "bad");
+        send.disabled = !ready();
+      }
+    });
+    box.append(h("div", {}, send));
+    msgEl.querySelector(".trace").before(box);
+    chat.scrollTop = chat.scrollHeight;
+    box.querySelector(".q-option")?.focus();
+  }
+
+  function closeQuestion(msgEl, ev) {
+    const box = msgEl.querySelector(`.agent-question[data-qid="${ev.question_id}"]`);
+    if (!box) return;
+    box.replaceChildren(h("p", { class: "hint" }, ev.reason === "answered"
+      ? `You answered: ${ev.answers.join("; ")}`
+      : "No answer in time, so the agent went with its best assumption."));
+  }
+
+  function showProgress(trace, steps) {
+    let list = trace.querySelector(".progress-list");
+    if (!list) { list = h("ul", { class: "progress-list", "aria-label": "Plan" }); trace.prepend(list); }
+    const mark = { done: "\u2713", in_progress: "\u25B8", pending: "\u25CB" };
+    list.replaceChildren(...steps.map((st) => h("li", { class: `step-${st.status}` }, h("span", { "aria-hidden": "true" }, mark[st.status] || ""), ` ${st.title}`)));
+  }
+
+  // A message to the agent while it works. It sees it with its next tool result.
+  async function sendToRun(text) {
+    const bubble = h("div", { class: "msg msg-user msg-pending", title: "Sent while the agent works" }, text);
+    chat.append(bubble);
+    chat.scrollTop = chat.scrollHeight;
+    prompt.value = "";
+    try {
+      await api(`/api/runs/${s.runId}/message`, { method: "POST", json: { text } });
+      s.pendingBubbles.push(bubble);
+    } catch (err) {
+      bubble.remove();
+      if (!prompt.value.trim()) prompt.value = text;
+      toast(err.message, "bad");
+    }
+  }
+
   async function generate(resend = null, isResend = false, resendRef = null) {
     const text = isResend ? resend : prompt.value.trim();
+    if (text && s.running && !isResend && s.runId && s.interactive) { sendToRun(text); return; }
     if (!text || s.running) return;
     if (!isResend && s.ref?.uploading) { toast("Wait for the reference file to finish uploading."); return; }
     const [connection, model] = (picker.value || "").split("::");
@@ -888,6 +964,10 @@ async function Studio(root, [designId]) {
     const body = $(".body", msgEl);
     let totals = null;
     let steps = 0;
+    let undelivered = [];
+    let stopped = false;
+    s.runId = null;
+    s.pendingBubbles = [];
     s.abort = new AbortController();
     try {
       const res = await fetch("/api/generate", {
@@ -909,10 +989,19 @@ async function Studio(root, [designId]) {
           const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
           if (!line.trim()) continue;
           const ev = JSON.parse(line);
-          if (ev.type === "status") status.lastChild.textContent = ev.message;
+          if (ev.type === "run") {
+            s.runId = ev.run_id;
+            s.interactive = !!ev.interactive;
+            if (s.interactive) prompt.placeholder = "Message the agent while it works";
+          } else if (ev.type === "status") status.lastChild.textContent = ev.message;
           else if (ev.type === "assistant") body.textContent = ev.text;
-          else if (ev.type === "tool") trace.append(h("div", {}, ev.name === "submit_design" ? "Saving design" : ev.name === "list_parts" ? "Looking up parts" : "Checking design"));
+          else if (ev.type === "tool" && TOOL_LABELS[ev.name]) trace.append(h("div", {}, TOOL_LABELS[ev.name]));
+          else if (ev.type === "question" && ev.kind === "agent") askAgent(msgEl, ev);
           else if (ev.type === "question") askHardware(msgEl, ev, text, ref);
+          else if (ev.type === "question_closed") closeQuestion(msgEl, ev);
+          else if (ev.type === "progress") showProgress(trace, ev.steps);
+          else if (ev.type === "message_delivered") s.pendingBubbles.splice(0, ev.count).forEach((b) => { b.classList.remove("msg-pending"); b.title = "Seen by the agent"; });
+          else if (ev.type === "undelivered") undelivered = ev.messages;
           else if (ev.type === "reference") trace.append(h("div", {}, `Using reference ${ev.reference.name}${ev.image_sent ? " (with image)" : ""}`));
           else if (ev.type === "notice") trace.append(h("div", {}, ev.message));
           else if (ev.type === "check") trace.append(h("div", { class: ev.ok ? "ok" : "fail" }, ev.ok ? `Rendered: ${ev.stats.size_mm.join(" x ")} mm${ev.stats.issues.length ? `, ${ev.stats.issues.length} issue(s)` : ""}` : `Render failed: ${ev.error}`));
@@ -945,7 +1034,7 @@ async function Studio(root, [designId]) {
         }
       }
     } catch (err) {
-      if (err.name === "AbortError") msgEl.append(h("div", { class: "hint" }, "Stopped."));
+      if (err.name === "AbortError") { stopped = true; msgEl.append(h("div", { class: "hint" }, "Stopped.")); }
       else msgEl.append(h("div", { class: "err-box" }, err.message));
     } finally {
       status.remove();
@@ -959,10 +1048,22 @@ async function Studio(root, [designId]) {
       s.running = false;
       s.abort = null;
       s.inFlight = null;
+      s.runId = null;
+      // messages the agent never saw: re-sent below, or given back to edit after a stop
+      if (stopped && s.pendingBubbles.length && !prompt.value.trim()) prompt.value = s.pendingBubbles.map((b) => b.textContent).join("\n\n");
+      s.pendingBubbles.forEach((b) => b.remove());
+      s.pendingBubbles = [];
+      prompt.placeholder = "Describe a part, or ask for a change to the current one";
       sendBtn.innerHTML = icons.send + "Generate";
       chat.scrollTop = chat.scrollHeight;
       // The run may have resolved a model alias (sonnet -> its full id): show it.
       loadSettings().then(() => relabelModels(picker)).catch(() => {});
+    }
+    // Messages sent too late for the agent to see: they become the next request.
+    if (undelivered.length && !stopped) {
+      const next = undelivered.join("\n\n");
+      addUser(next);
+      generate(next, true, null);
     }
   }
 

@@ -246,28 +246,55 @@ def test_design_run_through_claude_code(server):
     log = json.loads((env.claude_code.config_dir(cid) / "last-run.json").read_text())
     args = log["args"]
     assert args[args.index("--tools") + 1] == "" and "--restricted" in args and "--strict-mcp-config" in args
-    assert args[args.index("--allowedTools") + 1] == "mcp__buildplate__check_design,mcp__buildplate__submit_design,mcp__buildplate__list_parts"
-    assert args[args.index("--permission-mode") + 1] == "dontAsk" and "--no-session-persistence" in args
+    assert args[args.index("--allowedTools") + 1] == ",".join(
+        f"mcp__buildplate__{t}" for t in ("check_design", "submit_design", "list_parts", "update_progress", "ask_user"))
+    assert args[args.index("--permission-mode") + 1] == "dontAsk" and "--resume" not in args
     assert "ANTHROPIC_API_KEY" not in log["env"] and "CLAUDE_CODE_USE_BEDROCK" not in log["env"]
-    assert log["cwd_files"] == [".mcp-run.json"]  # an empty working folder apart from the MCP config
+    # the design's own working folder, with no run token in it
+    assert log["cwd"].startswith(str(env.config.DATA_DIR / "workspaces")) and log["cwd_files"] == [".buildplate"]
+    assert not log["args"][log["args"].index("--mcp-config") + 1].startswith(log["cwd"])
     assert "a 20 mm test block" in log["prompt"]
+    assert "Do not ask the user questions" not in args[args.index("--system-prompt") + 1]
     check = json.loads((env.claude_code.config_dir(cid) / "last-check.json").read_text())
     assert check["kinds"] == ["text", "image"] and "Render: OK" in check["text"]
     # the run's token stopped working when the run ended
     assert not any(k for k in __import__("app.claude_runtime", fromlist=["_RUNS"])._RUNS)
 
-    # a follow-up request sends the earlier conversation and current code
+    # the workspace is the design's, and holds the saved design
     design_id = done["design_id"]
+    first_cwd = log["cwd"]
+    assert env.db.design_workspace(design_id) == Path(first_cwd).name
+    assert (Path(first_cwd) / "design.scad").read_text() == "cube([20, 10, 5]);"
+    session_id = env.db.get_session(Path(first_cwd).name, cid)["session_id"]
 
-    async def follow():
+    async def follow(prompt, code=None):
         events.clear()
-        async for ev in env.agent.run("make it taller", design_id=design_id, connection=cid, model="sonnet"):
+        async for ev in env.agent.run(prompt, design_id=design_id, current_code=code, connection=cid, model="sonnet"):
             events.append(ev)
 
-    asyncio.run(follow())
+    # a follow-up resumes Claude Code's session in the same folder, so it sends only the new request
+    asyncio.run(follow("make it taller"))
     log = json.loads((env.claude_code.config_dir(cid) / "last-run.json").read_text())
-    assert "Earlier conversation" in log["prompt"] and "cube([20, 10, 5]);" in log["prompt"] and "make it taller" in log["prompt"]
-    assert events[-1]["type"] == "done" and events[-1]["version"] == 2
+    assert log["args"][log["args"].index("--resume") + 1] == session_id and log["cwd"] == first_cwd
+    assert "make it taller" in log["prompt"] and "Earlier conversation" not in log["prompt"]
+    assert "cube([20, 10, 5]);" not in log["prompt"]  # the session already has the code
+    assert events[-1]["type"] == "done" and events[-1]["version"] == 2 and events[-1]["resumed"]
+
+    # code edited in Studio since the session's last turn is sent along
+    asyncio.run(follow("add a hole", code="cube([30, 10, 5]);"))
+    log = json.loads((env.claude_code.config_dir(cid) / "last-run.json").read_text())
+    assert "--resume" in log["args"] and "cube([30, 10, 5]);" in log["prompt"] and "has changed" in log["prompt"]
+
+    # a session Claude Code no longer has falls back to the chat history
+    for f in (env.claude_code.config_dir(cid) / "projects").glob("*/*.jsonl"):
+        f.unlink()
+    asyncio.run(follow("make it wider"))
+    log = json.loads((env.claude_code.config_dir(cid) / "last-run.json").read_text())
+    assert "--resume" not in log["args"] and "Earlier conversation" in log["prompt"]
+
+    # deleting the design removes its workspace and sessions
+    env.db.delete_design(design_id)
+    assert not Path(first_cwd).exists() and env.db.get_session(Path(first_cwd).name, cid) is None
 
 
 def test_run_without_submit_saves_last_good(server):
@@ -532,3 +559,70 @@ def test_reference_picture_goes_in_a_stream_json_message(server):
     text, image = msg["message"]["content"]
     assert "Reference: photo.png" in text["text"]
     assert image["type"] == "image" and image["source"]["media_type"] == "image/png"
+
+
+def test_ask_user_and_messages_during_a_run(server):
+    """The agent asks a question, Studio answers it, and a message sent while the run
+    works reaches the agent before it saves (issue #48)."""
+    env = server
+    from app import runs
+
+    cid = env.connections.create("anthropic.claude_code", "Plan", {})["id"]
+    events = []
+
+    async def go():
+        async for ev in env.agent.run("PROGRESS ASK_USER block", connection=cid, model="sonnet"):
+            events.append(ev)
+            if ev["type"] == "question":
+                runs.send(ev["run_id"], "use M3 screws")
+                runs.answer(ev["run_id"], ev["question_id"], ["3000mAh pouch"])
+
+    asyncio.run(go())
+    q = next(e for e in events if e["type"] == "question")
+    assert q["kind"] == "agent" and q["questions"][0]["header"] == "Battery" and len(q["questions"][0]["options"]) == 2
+    assert any(e["type"] == "progress" and e["steps"][1] == {"title": "Check", "status": "in_progress"} for e in events)
+    assert any(e["type"] == "question_closed" and e["answers"] == ["3000mAh pouch"] for e in events)
+    answer = json.loads((env.claude_code.config_dir(cid) / "last-answer.json").read_text())
+    assert "A: 3000mAh pouch" in answer and "use M3 screws" in answer  # the message came with the answer
+    done = events[-1]
+    assert done["type"] == "done", done
+    msgs = [m["content"] for m in env.db.get_design(done["design_id"])["messages"]]
+    # in the order they happened: the answer, then the message the agent saw with it
+    assert msgs == ["PROGRESS ASK_USER block", "Answered: Which battery? 3000mAh pouch", "use M3 screws", "A 20 mm block."]
+    assert not runs._LIVE  # the run stopped taking answers and messages when it ended
+
+
+def test_message_before_submit_holds_the_save(server):
+    env = server
+    from app import runs
+
+    cid = env.connections.create("anthropic.claude_code", "Plan", {})["id"]
+    events = []
+
+    async def go():
+        async for ev in env.agent.run("a block", connection=cid, model="sonnet"):
+            events.append(ev)
+            if ev["type"] == "check":
+                runs.send(events[0]["run_id"], "make it 30 mm instead")
+
+    asyncio.run(go())
+    held = json.loads((env.claude_code.config_dir(cid) / "held-submit.json").read_text())
+    assert held.startswith("Not saved yet") and "make it 30 mm instead" in held
+    assert events[-1]["type"] == "done"
+
+
+def test_mcp_runs_cannot_ask(server):
+    env = server
+    cid = env.connections.create("anthropic.claude_code", "Plan", {})["id"]
+    events = []
+
+    async def go():
+        async for ev in env.agent.run("ASK_USER block", connection=cid, model="sonnet", source="mcp"):
+            events.append(ev)
+
+    asyncio.run(go())
+    args = json.loads((env.claude_code.config_dir(cid) / "last-run.json").read_text())["args"]
+    assert "ask_user" not in args[args.index("--allowedTools") + 1]
+    assert "can't be asked" in args[args.index("--system-prompt") + 1]
+    assert "can't be asked" in json.loads((env.claude_code.config_dir(cid) / "last-answer.json").read_text())
+    assert not any(e["type"] == "question" for e in events) and events[-1]["type"] == "done"

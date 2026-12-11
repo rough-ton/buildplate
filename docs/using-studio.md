@@ -43,13 +43,29 @@ You see each step as it runs:
 4. The model fixes anything wrong and checks again, up to the step limit in Settings.
 5. The final design is saved as a new version and placed on the plate.
 
+For a request with several steps, the agent may show its plan as a checklist above the steps and tick items off as it goes.
+
 Select **Stop** at any time to cancel. Tokens already used are still recorded.
+
+### When the agent asks you something
+
+If a request is ambiguous and a wrong guess would be expensive to redo, the agent may stop and ask up to four multiple-choice questions, for example which battery to design around, or whether to use heat-set inserts or nuts. Pick an option for each (some questions let you pick several), or type your own answer, then select **Send answers**. The request waits for you for up to 10 minutes; after that the agent carries on with its best assumption and says which one it made.
+
+Requests made over MCP (`generate_design`) have no one to answer, so the agent doesn't ask questions there.
+
+### Sending a message while the agent works
+
+You can keep typing while a request runs. Press Enter to send the agent a message, such as "use M3 screws instead" or "move the lanyard hole to the sides". Your message appears faded until the agent sees it, which happens at its next step. If you send one just as it saves, it won't save yet: it takes your message into account first. A message sent too late to make it into the request is sent as the next request when it finishes.
 
 Under each answer you see the tokens and cost for that request. The total for your current session appears below the prompt.
 
 ## Changing a design
 
-Keep typing in the same conversation to refine it: "make it 10 mm taller", "add a lip around the top", "the holes should be 5 mm". The agent receives the current code and edits it rather than starting over.
+Keep typing in the same conversation to refine it: "make it 10 mm taller", "add a lip around the top", "the holes should be 5 mm". The agent edits the current design rather than starting over.
+
+Follow-ups on the same AI connection continue the agent's own session, so it remembers everything from earlier requests: what it tried, the measurements it worked out and why each feature is where it is, not just the chat. If you edit the code in Studio between requests, the agent gets your edited code. If you switch to another connection, the agent starts a new session and gets the conversation and the current code instead.
+
+Each design has its own working folder on the server. Files you attach are copied into it, and the current design is kept there.
 
 Select **New** to start a fresh design.
 

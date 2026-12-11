@@ -59,6 +59,15 @@ class FakeClient:
 
     async def create_session(self, **kw):
         self.fake.session = FakeSession(self.fake, kw)
+        self.fake.session.session_id = f"cs_{len(self.fake.prompts)}"
+        return self.fake.session
+
+    async def resume_session(self, session_id, **kw):
+        if session_id in self.fake.lost:
+            raise RuntimeError("session not found")
+        self.fake.resumed.append(session_id)
+        self.fake.session = FakeSession(self.fake, kw)
+        self.fake.session.session_id = session_id
         return self.fake.session
 
     async def stop(self):
@@ -80,7 +89,8 @@ def env(tmp_path, monkeypatch):
         importlib.reload(m)
     db.init()
     fake = SimpleNamespace(authenticated=True, models=[("gpt-5.2", "enabled"), ("claude-sonnet-4.5", "enabled"), ("o9", "disabled")],
-                           script=[], prompts=[], attachments=[], session=None, stopped=0, aborted=0, tokens=[])
+                           script=[], prompts=[], attachments=[], session=None, stopped=0, aborted=0, tokens=[],
+                           resumed=[], lost=set())
 
     async def client(token, connection_id, workdir):
         fake.tokens.append(token)
@@ -185,10 +195,13 @@ def test_design_request_through_copilot(env):
     assert any(e["type"] == "assistant" and "20 mm block" in e["text"] for e in events)
     kw = env.fake.session.kw
     assert kw["model"] == "claude-sonnet-4.5"
-    assert kw["available_tools"] == ["custom:check_design", "custom:list_parts", "custom:submit_design"]
-    assert [t.name for t in kw["tools"]] == ["check_design", "list_parts", "submit_design"]
-    assert [t.is_terminal for t in kw["tools"]] == [False, False, True] and all(t.skip_permission for t in kw["tools"])
-    assert kw["system_message"]["mode"] == "append" and "Your only tools are" in kw["system_message"]["content"]
+    names = ["check_design", "submit_design", "list_parts", "update_progress", "ask_user"]
+    assert kw["available_tools"] == [f"custom:{n}" for n in names]
+    assert [t.name for t in kw["tools"]] == names
+    assert [t.is_terminal for t in kw["tools"]] == [False, True, False, False, False] and all(t.skip_permission for t in kw["tools"])
+    assert kw["system_message"]["mode"] == "append" and "Use only Buildplate's tools" in kw["system_message"]["content"]
+    assert "Do not ask the user questions" not in kw["system_message"]["content"]
+    assert kw["working_directory"].startswith(str(env.tmp / "workspaces"))
     assert "a 20 mm block" in env.fake.prompts[0]
     r = env.db.get_run(events[0]["run_id"])
     assert (r["billing"], r["cost_usd"], r["input_tokens"], r["output_tokens"], r["cache_read_tokens"]) == ("subscription", 0, 2700, 380, 400)
@@ -282,3 +295,52 @@ def test_reference_picture_is_sent_as_an_attachment(env):
     env.fake.script.append([("tool", "submit_design", {"code": "cube(5);", "title": "Cube", "summary": "A cube."})])
     run(env, cid)
     assert env.fake.attachments[-1] is None
+
+
+def test_follow_up_resumes_the_copilot_session(env):
+    cid = connect(env)
+    submit = [("tool", "submit_design", {"code": "cube([20,10,5]);", "title": "Block", "summary": "A block."}),
+              ("usage", {"input_tokens": 100, "output_tokens": 10})]
+    env.fake.script += [list(submit), list(submit), list(submit)]
+    first = run(env, cid)[-1]
+    assert first["type"] == "done" and not env.fake.resumed
+
+    def follow(prompt):
+        events = []
+
+        async def go():
+            async for e in env.agent.run(prompt, design_id=first["design_id"], connection=cid, model="claude-sonnet-4.5"):
+                events.append(e)
+
+        asyncio.run(go())
+        return events
+
+    done = follow("make it taller")[-1]
+    assert done["type"] == "done" and env.fake.resumed == ["cs_0"]
+    assert env.fake.prompts[-1].startswith("Requested change: make it taller")
+    # a session the runtime no longer has: a new one, with the chat history
+    env.fake.lost.add("cs_0")
+    done = follow("make it wider")[-1]
+    assert done["type"] == "done" and env.fake.resumed == ["cs_0"] and "Earlier conversation" in env.fake.prompts[-1]
+
+
+def test_copilot_ask_user(env):
+    from app import runs
+
+    cid = connect(env)
+    env.fake.script.append([
+        ("tool", "ask_user", {"questions": [{"question": "Inserts or nuts?", "options": [{"label": "Inserts"}, {"label": "Nuts"}]}]}),
+        ("tool", "submit_design", {"code": "cube([20,10,5]);", "title": "Block", "summary": "A block."}),
+        ("usage", {"input_tokens": 100, "output_tokens": 10}),
+    ])
+    events = []
+
+    async def go():
+        async for e in env.agent.run("a box", connection=cid, model="claude-sonnet-4.5"):
+            events.append(e)
+            if e["type"] == "question":
+                runs.answer(e["run_id"], e["question_id"], [["Nuts"]])
+
+    asyncio.run(go())
+    assert events[-1]["type"] == "done"
+    assert "A: Nuts" in env.fake.session.results[0].text_result_for_llm

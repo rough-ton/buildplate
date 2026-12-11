@@ -1,10 +1,14 @@
 """Design runs through Claude Code (the Claude subscription connection).
 
 Claude Code drives the loop: Buildplate starts `claude -p` with every built-in tool
-removed, in an empty working folder, and gives it exactly two MCP tools on a
-run-scoped endpoint (/mcp-run): check_design and submit_design. Each run gets its own
+removed, in the design's own working folder (see workspace.py), and gives it only
+Buildplate's tools on a run-scoped endpoint (/mcp-run): check_design, submit_design,
+list_parts, update_progress and, for Studio requests, ask_user. Each run gets its own
 bearer token, valid only while the run lasts, so tool calls are tied to the run: they
 stream check and preview events to Studio and record the submitted design.
+
+Claude Code keeps its session in the connection's own config folder, so a follow-up
+request on the same design and connection resumes it (--resume) with its full context.
 
 Claude Code's stream-json output is translated into the same events the LiteLLM loop
 produces (status, assistant, tool, code, check, preview, usage), so Studio, Usage and
@@ -27,11 +31,11 @@ from typing import Any, AsyncIterator
 
 from mcp.server.mcpserver import Context, Image, MCPServer
 
-from . import claude_code, config, connections, db, providers
+from . import claude_code, config, connections, db, providers, runs
 from . import parts as parts_lib
 
 SERVER_NAME = "buildplate"
-TOOL_NAMES = ("check_design", "submit_design", "list_parts")
+TOOL_NAMES = ("check_design", "submit_design", "list_parts", "update_progress", "ask_user")
 _DONE = object()
 
 
@@ -93,7 +97,7 @@ async def check_design(code: str, ctx: Context) -> list[Any]:
         await run.queue.put(e)
     if check["ok"]:
         run.last_good = {"code": code, "stats": check["stats"]}
-    out: list[Any] = [text]
+    out: list[Any] = [runs.with_messages(run.run_id, text)]
     if img:
         out.append(Image(data=base64.b64decode(img), format="png"))
     return out
@@ -110,7 +114,20 @@ async def check_design(code: str, ctx: Context) -> list[Any]:
 async def list_parts(ctx: Context, query: str = "", category: str = "") -> list[Any]:
     run = _state(ctx)
     await run.queue.put({"type": "tool", "name": "list_parts"})
-    return [parts_lib.search_for_agent(query, category)]
+    return [runs.with_messages(run.run_id, parts_lib.search_for_agent(query, category))]
+
+
+@run_mcp.tool(description=runs.UPDATE_PROGRESS_DESCRIPTION, structured_output=False)
+async def update_progress(steps: list[dict[str, Any]], ctx: Context) -> list[Any]:
+    run = _state(ctx)
+    return [runs.progress(run.run_id, steps)]
+
+
+@run_mcp.tool(description=runs.ASK_USER_DESCRIPTION, structured_output=False)
+async def ask_user(questions: list[dict[str, Any]], ctx: Context) -> list[Any]:
+    run = _state(ctx)
+    await run.queue.put({"type": "tool", "name": "ask_user"})
+    return [await runs.ask(run.run_id, questions)]
 
 
 @run_mcp.tool(
@@ -134,7 +151,7 @@ async def submit_design(code: str, title: str, summary: str, ctx: Context, tags:
     if not check["ok"]:
         return ["Not saved, fix these problems first.\n" + text]
     run.last_good = {"code": code, "stats": check["stats"]}
-    problem = parts_lib.check_submission(run.hardware_mode, parts or [], hardware_note)
+    problem = parts_lib.check_submission(run.hardware_mode, parts or [], hardware_note) or runs.hold_submit(run.run_id)
     if problem:
         return [problem]
     run.final = {"code": code, "title": title, "summary": summary, "tags": list(tags or []),
@@ -216,9 +233,12 @@ def friendly_error(text: str) -> tuple[str, str | None]:
     return (text.strip() or "Claude Code stopped unexpectedly.")[:800], None
 
 
-def build_args(binary: str, model: str, system: str, mcp_config_path: str, max_turns: int) -> list[str]:
-    allowed = ",".join(f"mcp__{SERVER_NAME}__{t}" for t in TOOL_NAMES)
-    return [
+def build_args(binary: str, model: str, system: str, mcp_config_path: str, max_turns: int,
+               resume: str | None = None, interactive: bool = False) -> list[str]:
+    from .agent import run_tool_names
+
+    allowed = ",".join(f"mcp__{SERVER_NAME}__{t}" for t in run_tool_names(interactive))
+    args = [
         binary, "-p",
         "--model", model,
         "--system-prompt", system,
@@ -231,15 +251,24 @@ def build_args(binary: str, model: str, system: str, mcp_config_path: str, max_t
         "--max-turns", str(max_turns),
         "--output-format", "stream-json", "--verbose",
         "--include-partial-messages",  # per-step output tokens arrive in message_delta
-        "--no-session-persistence",
     ]
+    if resume:
+        args += ["--resume", resume]
+    return args
+
+
+def session_exists(connection_id: str, session_id: str | None) -> bool:
+    """Whether Claude Code still has this session saved in the connection's folder
+    (a signed-out or re-created connection loses them)."""
+    if not session_id or not all(ch.isalnum() or ch == "-" for ch in session_id):
+        return False
+    return any((claude_code.config_dir(connection_id) / "projects").glob(f"*/{session_id}.jsonl"))
 
 
 SYSTEM_SUFFIX = """
 
-You are running inside Buildplate. Your only tools are check_design, list_parts and submit_design.
-Pass the complete OpenSCAD source every time. Do not ask the user questions; make
-sensible assumptions and state them briefly in the summary."""
+You are running inside Buildplate. Use only Buildplate's tools. Pass the complete OpenSCAD
+source to check_design and submit_design every time."""
 
 
 async def design_loop(
@@ -253,11 +282,15 @@ async def design_loop(
     state: dict[str, Any],
     hardware_mode: str = "ask",
     images: list[str] | None = None,
+    workdir: str | None = None,
+    resume: str | None = None,
+    interactive: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run Claude Code for one design request, yielding Studio events. On return,
-    state["final"], state["last_good"] and state["totals"] hold the outcome; an error
-    is raised as claude_code.ClaudeCodeError with a user-facing message. images are
-    base64 PNGs sent with the prompt (a reference file's picture)."""
+    state["final"], state["last_good"], state["totals"] and state["session_id"] hold the
+    outcome; an error is raised as claude_code.ClaudeCodeError with a user-facing
+    message. images are base64 PNGs sent with the prompt (a reference file's picture).
+    workdir is the design's working folder; resume continues a saved session."""
     binary = claude_code.binary()
     if binary is None:
         raise claude_code.ClaudeCodeError("Claude Code is not installed. Open Settings > AI connections and install it.")
@@ -265,9 +298,13 @@ async def design_loop(
     token = "bprun_" + secrets.token_urlsafe(32)
     run = RunState(run_id=run_id, vision=vision, hardware_mode=hardware_mode)
     _RUNS[token] = run
-    workdir = tempfile.mkdtemp(prefix="bp-run-", dir=str(config.CACHE_DIR))
-    os.chmod(workdir, 0o700)
-    mcp_path = os.path.join(workdir, ".mcp-run.json")
+    if workdir is None:
+        workdir = tempfile.mkdtemp(prefix="bp-run-", dir=str(config.CACHE_DIR))
+        os.chmod(workdir, 0o700)
+    # the run's token stays out of the working folder
+    confdir = tempfile.mkdtemp(prefix="bp-mcp-", dir=str(config.CACHE_DIR))
+    os.chmod(confdir, 0o700)
+    mcp_path = os.path.join(confdir, "mcp-run.json")
     with open(os.open(mcp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
         json.dump({"mcpServers": {SERVER_NAME: {
             "type": "http",
@@ -275,7 +312,7 @@ async def design_loop(
             "headers": {"Authorization": f"Bearer {token}"},
         }}}, fh)
 
-    args = build_args(str(binary), model, system + SYSTEM_SUFFIX, mcp_path, max_iterations + 2)
+    args = build_args(str(binary), model, system + SYSTEM_SUFFIX, mcp_path, max_iterations + 2, resume, interactive)
     if images:
         # a plain-text prompt cannot carry a picture: send one stream-json user message instead
         args.insert(args.index("--output-format"), "--input-format")
@@ -289,7 +326,8 @@ async def design_loop(
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        env=claude_code.child_env(connection_id), cwd=workdir, limit=32 * 1024 * 1024,
+        env=claude_code.child_env(connection_id, {"MCP_TOOL_TIMEOUT": str((runs.QUESTION_TIMEOUT + 60) * 1000)}),
+        cwd=workdir, limit=32 * 1024 * 1024,
     )
     totals = state["totals"]
     for k in TOKEN_KEYS:
@@ -336,6 +374,8 @@ async def design_loop(
                 continue  # subagent traffic; whole-run totals come from modelUsage
             if kind == "system" and ev.get("subtype") == "init":
                 resolved_model = ev.get("model") or model
+                if ev.get("session_id"):
+                    state["session_id"] = ev["session_id"]
                 if resolved_model != model:
                     db.set_run_model(run_id, resolved_model)
                     try:
@@ -419,7 +459,7 @@ async def design_loop(
         if not task.done():
             task.cancel()
         _RUNS.pop(token, None)
-        shutil.rmtree(workdir, ignore_errors=True)
+        shutil.rmtree(confdir, ignore_errors=True)
         # Always save what the run used, even when it was stopped or crashed.
         _save_totals(run_id, steps, record_step, result, totals, resolved_model, rate_limit, connection_id)
     state["final"], state["last_good"] = run.final, run.last_good

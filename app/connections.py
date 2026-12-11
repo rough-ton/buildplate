@@ -129,6 +129,9 @@ def delete(cid: str) -> None:
     if not any(c["id"] == cid for c in conns):
         raise KeyError(cid)
     store.set_connections([c for c in conns if c["id"] != cid])
+    from . import db
+
+    db.forget_sessions(connection_id=cid)  # its sessions can't be resumed any more
 
 
 def mark(cid: str, state: str, detail: str = "", models: list[str] | None = None) -> None:

@@ -224,14 +224,27 @@ def test_scad_reference_is_kept_apart_from_the_design_code(env, monkeypatch):
     _ollama(env, "off")
     src = "module knob() { cylinder(d=30, h=12); }\nknob();\n"
     r = save(env, "knob.scad", src.encode())
-    seen = _fake_model(monkeypatch, SUBMIT + SUBMIT)
+    seen = _fake_model(monkeypatch, SUBMIT + SUBMIT + SUBMIT)
     first = _run(env, "a knob like this but 40 mm", reference=r["id"])
     content = seen[0][-1]["content"]
     assert "```openscad-reference\n" + src.strip() in content and "Current design code" not in content
     assert "not the code to edit" in content
-    # a follow-up edits the design; the reference is only recalled by name and summary
-    _run(env, "make it taller", design_id=first[-1]["design_id"])
+    # the original file is copied into the design's workspace
+    from app import workspace
+
+    design_id = first[-1]["design_id"]
+    ws = env.db.design_workspace(design_id)
+    assert (workspace.path(ws) / "attachments" / "knob.scad").read_text() == src
+    # a follow-up continues the saved conversation, which already holds the reference and the code
+    _run(env, "make it taller", design_id=design_id)
     follow = seen[1]
+    assert json.dumps(follow).count("```openscad-reference") == 1
+    assert follow[-1]["content"].startswith("Requested change: make it taller")
+    # without a saved conversation, the reference is only recalled by name and summary
+    for f in (workspace.path(ws) / ".buildplate").glob("transcript-*.json"):
+        f.unlink()
+    _run(env, "make it wider", design_id=design_id)
+    follow = seen[2]
     assert "(Attached reference: knob.scad" in follow[1]["content"]
     assert "```openscad-reference" not in json.dumps(follow)
     assert follow[-1]["content"].startswith("Current design code:\n```openscad\ncube([20,10,5]);")
