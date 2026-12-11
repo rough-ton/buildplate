@@ -13,9 +13,10 @@ import contextlib
 import json
 import re
 import time
+from pathlib import Path
 from typing import Any, AsyncIterator
 
-from . import agent_tools, connections, db, netpolicy, openscad, parts, providers, runs, workspace
+from . import agent_tools, connections, db, meshfiles, netpolicy, openscad, parts, providers, runs, workspace
 from . import reference as references
 from .auth_methods import MethodError
 from .settings import store
@@ -53,20 +54,29 @@ LIST_PARTS_TOOL = {
     },
 }
 
+MODEL_FILE = {"type": "string", "description": (
+    "Instead of code: a .3mf or .stl file in the working folder, e.g. out/case.3mf, for a model you edited rather "
+    "than wrote in OpenSCAD. A 3MF project keeps its parts, plates and settings.")}
+RECIPE_FILE = {"type": "string", "description": "With model_file: the script in the working folder that produced it, so it can be re-run."}
+HARDWARE_CHANGES = {"type": "array", "items": {"type": "string"}, "description": (
+    "Hardware the user has to change, one line each: new screw lengths, cable or pigtail lengths, parts no longer needed.")}
+CHECK_DESCRIPTION = (
+    "Validate a design for 3D printing (size, watertightness, bed placement, build volume) and, when supported, return "
+    "a preview image with iso, front, right and top views. Pass OpenSCAD code, or model_file for a 3MF or STL in the "
+    "working folder. Call this before submitting and after every fix.")
+SUBMIT_DESCRIPTION = (
+    "Save the final, checked design. Ends the task. Pass the OpenSCAD code, or model_file (and recipe_file) for a model "
+    "edited as a mesh. It is checked again and only saved if it passes.")
+
 TOOLS = [
     {
         "type": "function",
         "function": {
             "name": "check_design",
-            "description": (
-                "Render OpenSCAD code, validate the resulting mesh for 3D printing (size, watertightness, "
-                "bed placement, build volume) and, when supported, return a preview image with iso, front, "
-                "right and top views. Call this before submitting and after every fix."
-            ),
+            "description": CHECK_DESCRIPTION,
             "parameters": {
                 "type": "object",
-                "properties": {"code": {"type": "string", "description": "Complete OpenSCAD source."}},
-                "required": ["code"],
+                "properties": {"code": {"type": "string", "description": "Complete OpenSCAD source."}, "model_file": MODEL_FILE},
             },
         },
     },
@@ -74,11 +84,14 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "submit_design",
-            "description": "Save the final, checked design. Ends the task.",
+            "description": SUBMIT_DESCRIPTION,
             "parameters": {
                 "type": "object",
                 "properties": {
                     "code": {"type": "string", "description": "Complete final OpenSCAD source."},
+                    "model_file": MODEL_FILE,
+                    "recipe_file": RECIPE_FILE,
+                    "hardware_changes": HARDWARE_CHANGES,
                     "title": {"type": "string", "description": "Short name for the part, 2 to 6 words."},
                     "summary": {
                         "type": "string",
@@ -95,11 +108,45 @@ TOOLS = [
                         "description": "Only when hardware was asked to be avoided but is unavoidable: one sentence on why.",
                     },
                 },
-                "required": ["code", "title", "summary"],
+                "required": ["title", "summary"],
             },
         },
     },
 ]
+
+
+async def check_any(args: dict[str, Any], root: Any, want_image: bool) -> tuple[str, dict[str, Any], str | None]:
+    """check_design and submit_design's check, for OpenSCAD code or a model file."""
+    model_file = str(args.get("model_file") or "").strip()
+    if model_file:
+        if root is None:
+            return "Error: model_file needs a working folder.", {"ok": False, "events": []}, None
+        return await meshfiles.check(Path(root), model_file, want_image)
+    code = str(args.get("code") or "")
+    if not code.strip():
+        return "Error: pass the OpenSCAD code, or model_file.", {"ok": False, "events": []}, None
+    return await _check(code, want_image)
+
+
+def good_from(args: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any]:
+    """The last design that passed its check, kept in case the run ends without a submit."""
+    out = {"code": str(args.get("code") or "") if not args.get("model_file") else "", "stats": stats}
+    if args.get("model_file"):
+        out["model_file"] = str(args["model_file"]).strip()
+        if args.get("recipe_file"):
+            out["recipe_file"] = str(args["recipe_file"]).strip()
+    return out
+
+
+def final_from(args: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any]:
+    """What submit_design saves."""
+    summary = str(args.get("summary") or "")
+    changes = [str(c).strip() for c in (args.get("hardware_changes") or []) if str(c).strip()]
+    if changes:
+        summary = (summary + "\n\nHardware changes:\n" + "\n".join(f"- {c}" for c in changes)).strip()
+    return {**good_from(args, stats), "title": str(args.get("title") or ""), "summary": summary,
+            "tags": list(args.get("tags") or []), "parts": list(args.get("parts") or []),
+            "hardware_note": str(args.get("hardware_note") or "")}
 
 
 ASK_USER_TOOL = {"type": "function", "function": {
@@ -383,17 +430,25 @@ async def run(
 
         final, last_good = state["final"], state["last_good"]
         if final is None and last_good:
-            final = {"code": last_good["code"], "title": "", "summary": "Stopped before submitting; saved the last design that rendered."}
+            final = {**last_good, "title": "", "summary": "Stopped before submitting; saved the last design that rendered."}
         if final is None:
             raise RuntimeError("The model did not produce a design that renders. Try rephrasing or a more capable model.")
 
-        res, stats = await openscad.validate(final["code"])
+        root = workspace.path(ws)
+        if final.get("model_file"):
+            stats = await asyncio.to_thread(meshfiles.stats_for, meshfiles.resolve(root, final["model_file"]))
+        else:
+            res, stats = await openscad.validate(final["code"])
         title = (final.get("title") or "").strip() or _title_from(prompt)
         if not design_id:
             design_id = db.create_design(title, source)
         elif final.get("title") and db.get_design(design_id) and db.get_design(design_id)["title"] == "Untitled":
             db.rename_design(design_id, title)
-        version = db.add_version(design_id, final["code"], final.get("summary", ""), stats, run_id)
+        version = db.add_version(design_id, final.get("code") or "", final.get("summary", ""), stats, run_id)
+        stored: dict[str, Any] = {}
+        if final.get("model_file"):
+            stored = await asyncio.to_thread(meshfiles.store, design_id, version, root, final["model_file"], final.get("recipe_file"))
+            db.set_version_files(design_id, version, stored["files"], stored["recipe"], stored["attribution"])
         bom = parts.normalize_bom(final.get("parts"))
         db.set_version_hardware(design_id, version, bom, mode, final.get("hardware_note") or "")
         tags = db.get_tags(design_id)
@@ -405,8 +460,9 @@ async def run(
         _save_interjections(design_id, run_id, live)
         db.add_message(design_id, "assistant", final.get("summary") or "Updated the design.", run_id)
         workspace.link(design_id, ws)
-        workspace.save_design(ws, final["code"])
-        _save_session(ws, target.id, method.runtime, state, final["code"])
+        if final.get("code"):
+            workspace.save_design(ws, final["code"])
+        _save_session(ws, target.id, method.runtime, state, final.get("code") or final.get("model_file"))
         db.finish_run(run_id, "ok", design_id=design_id)
         for ev in _drain(side, live):
             yield ev
@@ -416,14 +472,17 @@ async def run(
             "design_id": design_id,
             "version": version,
             "title": title,
-            "code": final["code"],
+            "code": final.get("code") or "",
+            "kind": "mesh" if final.get("model_file") else "scad",
+            "files": stored.get("files") or [],
+            "license_note": meshfiles.license_note(stored.get("attribution") or {}),
             "summary": final.get("summary", ""),
             "tags": tags,
             "bom": parts.resolve_bom(bom),
             "hardware_mode": mode,
             "hardware_note": final.get("hardware_note") or "",
             "stats": stats,
-            "params": openscad.parse_parameters(final["code"]),
+            "params": openscad.parse_parameters(final.get("code") or ""),
             "totals": totals,
             "resumed": resumed,
         }
@@ -706,19 +765,19 @@ async def _litellm_loop(target, run_id: str, design_id, current_code, prompt: st
                     pictures += ctx.images[-2:]
                 ctx.images.clear()
                 continue
-            if not code:
-                messages.append({"role": "tool", "tool_call_id": c.id, "content": "Error: 'code' is required."})
+            if name not in CODE_TOOLS:
+                messages.append({"role": "tool", "tool_call_id": c.id, "content": f"Error: there is no tool called {name}."})
                 continue
-            yield {"type": "code", "code": code}
-            result_text, check, img = await _check(code, vision and name == "check_design")
+            if code and not args.get("model_file"):
+                yield {"type": "code", "code": code}
+            result_text, check, img = await check_any(args, ctx.root if ctx else None, vision and name == "check_design")
             for e in check["events"]:
                 yield e
             if check["ok"]:
-                state["last_good"] = {"code": code, "stats": check["stats"]}
+                state["last_good"] = good_from(args, check["stats"])
             problem = parts.check_submission(mode, args.get("parts") or [], str(args.get("hardware_note") or "")) if name == "submit_design" else None
             if name == "submit_design" and check["ok"] and not problem:
-                state["final"] = {"code": code, "title": args.get("title", ""), "summary": args.get("summary", ""), "tags": args.get("tags") or [],
-                                  "parts": args.get("parts") or [], "hardware_note": str(args.get("hardware_note") or "")}
+                state["final"] = final_from(args, check["stats"])
                 return
             if problem:
                 messages.append({"role": "tool", "tool_call_id": c.id, "content": problem})

@@ -167,7 +167,11 @@ _ADDED_COLUMNS = {
     # agent's note when hardware was unavoidable, and what "mark as built" took
     "versions": {"bom": "TEXT", "hardware_mode": "TEXT", "hardware_note": "TEXT", "built": "TEXT",
                  # parameter values tuned in Studio (JSON {name: value}), kept with the version
-                 "param_values": "TEXT"},
+                 "param_values": "TEXT",
+                 # issue #48: "scad" (the default) or "mesh" for a version saved as a model file;
+                 # its stored files (JSON list), recipe (JSON {script, sources}) and the
+                 # source model's designer and license (JSON)
+                 "kind": "TEXT", "files": "TEXT", "recipe": "TEXT", "attribution": "TEXT"},
     # a reference file attached to a Studio request (JSON {id, name, kind, summary, ...})
     "messages": {"reference": "TEXT"},
     # where an inventory part came from (bambu | mcmaster | custom) and its part
@@ -404,9 +408,12 @@ def rename_design(design_id: str, title: str) -> None:
 
 
 def delete_design(design_id: str) -> None:
+    import shutil
+
     from . import workspace
 
     workspace.remove_for_design(design_id)
+    shutil.rmtree(config.DESIGNS_DIR / design_id, ignore_errors=True)  # files of versions saved as model files
     with tx() as c:
         c.execute("DELETE FROM designs WHERE id=?", (design_id,))
         c.execute("DELETE FROM design_fts WHERE design_id=?", (design_id,))
@@ -587,7 +594,7 @@ def get_design(design_id: str) -> dict[str, Any] | None:
         design["versions"] = _rows(
             c.execute(
                 "SELECT v.version, v.summary, v.stats, v.created_at, v.origin, v.provider, v.model, v.client, "
-                "v.bom, v.hardware_mode, v.hardware_note, v.built, v.param_values, "
+                "v.bom, v.hardware_mode, v.hardware_note, v.built, v.param_values, v.kind, v.attribution, "
                 "r.id AS run_id, r.input_tokens, r.output_tokens, r.cost_usd, r.cost_known "
                 "FROM versions v LEFT JOIN runs r ON r.id=v.run_id WHERE v.design_id=? ORDER BY v.version",
                 (design_id,),
@@ -634,6 +641,14 @@ def add_message(design_id: str, role: str, content: str, run_id: str | None = No
             "INSERT INTO messages (design_id, role, content, run_id, created_at, reference) VALUES (?,?,?,?,?,?)",
             (design_id, role, content, run_id, time.time(), json.dumps(reference) if reference else None),
         )
+
+
+def set_version_files(design_id: str, version: int, files: list[dict[str, Any]], recipe: dict[str, Any] | None,
+                      attribution: dict[str, str] | None) -> None:
+    """Mark a version as saved from a model file (kind "mesh")."""
+    with tx() as c:
+        c.execute("UPDATE versions SET kind='mesh', files=?, recipe=?, attribution=? WHERE design_id=? AND version=?",
+                  (json.dumps(files), json.dumps(recipe) if recipe else None, json.dumps(attribution or {}), design_id, version))
 
 
 # ---- workspaces and agent sessions -------------------------------------------

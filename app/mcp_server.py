@@ -195,9 +195,19 @@ async def get_design(design_id: str, version: int | None = None) -> dict[str, An
     v = db.get_version(design_id, version)
     if not v:
         return {"error": "Design not found"}
+    from . import meshfiles
+
+    kind = v.get("kind") or "scad"
+    extra: dict[str, Any] = {}
+    if kind == "mesh":
+        attribution = meshfiles.load_json(v.get("attribution")) or {}
+        extra = {"files": [f["name"] for f in meshfiles.load_json(v.get("files")) or []], "attribution": attribution,
+                 "license_note": meshfiles.license_note(attribution)}
     return {
         "design_id": design_id,
         "version": v["version"],
+        "kind": kind,  # "mesh": saved as a 3MF/STL edited by the agent; code is then empty
+        **extra,
         "code": v["scad"],
         "tags": db.get_tags(design_id),
         "generated_by": _generated_by(v),

@@ -33,6 +33,7 @@ from mcp.server.mcpserver import Context, Image, MCPServer
 
 from . import agent_tools, claude_code, config, connections, db, egress, netpolicy, providers, runs, sandbox
 from . import parts as parts_lib
+from .agent import CHECK_DESCRIPTION, SUBMIT_DESCRIPTION
 
 SERVER_NAME = "buildplate"
 TOOL_NAMES = ("check_design", "submit_design", "list_parts", "update_progress", "ask_user")
@@ -50,6 +51,7 @@ class RunState:
     queue: asyncio.Queue = field(default_factory=asyncio.Queue)
     final: dict[str, Any] | None = None
     last_good: dict[str, Any] | None = None
+    root: str | None = None  # the design's working folder, for model files
 
 
 _RUNS: dict[str, RunState] = {}
@@ -81,25 +83,24 @@ run_mcp = MCPServer(
 )
 
 
-@run_mcp.tool(
-    description=(
-        "Render OpenSCAD code, validate the resulting mesh for 3D printing (size, watertightness, bed placement, "
-        "build volume) and return a report with a preview image (iso, front, right and top views). "
-        "Call this before submitting and after every fix."
-    ),
-    structured_output=False,
-)
-async def check_design(code: str, ctx: Context) -> list[Any]:
+def _check_args(code: str, model_file: str) -> dict[str, Any]:
+    return {"code": code, "model_file": model_file}
+
+
+@run_mcp.tool(description=CHECK_DESCRIPTION + " Returns a report with a preview image.", structured_output=False)
+async def check_design(ctx: Context, code: str = "", model_file: str = "") -> list[Any]:
     from . import agent
 
     run = _state(ctx)
+    args = _check_args(code, model_file)
     await run.queue.put({"type": "tool", "name": "check_design"})
-    await run.queue.put({"type": "code", "code": code})
-    text, check, img = await agent._check(code, run.vision)
+    if code and not model_file:
+        await run.queue.put({"type": "code", "code": code})
+    text, check, img = await agent.check_any(args, run.root, run.vision)
     for e in check["events"]:
         await run.queue.put(e)
     if check["ok"]:
-        run.last_good = {"code": code, "stats": check["stats"]}
+        run.last_good = agent.good_from(args, check["stats"])
     out: list[Any] = [runs.with_messages(run.run_id, text)]
     if img:
         out.append(Image(data=base64.b64decode(img), format="png"))
@@ -133,32 +134,31 @@ async def ask_user(questions: list[dict[str, Any]], ctx: Context) -> list[Any]:
     return [await runs.ask(run.run_id, questions)]
 
 
-@run_mcp.tool(
-    description=(
-        "Save the final, checked design. Ends the task. The code is checked again and only saved if it renders. "
-        "parts lists every hardware part the design uses as {part: id, key or name, quantity, use}; hardware_note "
-        "explains unavoidable hardware when none was asked for."
-    ),
-    structured_output=False,
-)
-async def submit_design(code: str, title: str, summary: str, ctx: Context, tags: list[str] | None = None,
-                        parts: list[dict[str, Any]] | None = None, hardware_note: str = "") -> list[Any]:
+@run_mcp.tool(description=SUBMIT_DESCRIPTION + (
+    " parts lists every hardware part the design uses as {part: id, key or name, quantity, use}; hardware_note explains "
+    "unavoidable hardware when none was asked for; hardware_changes lists what the user has to change (screw and cable "
+    "lengths, parts no longer needed)."), structured_output=False)
+async def submit_design(title: str, summary: str, ctx: Context, code: str = "", model_file: str = "", recipe_file: str = "",
+                        tags: list[str] | None = None, parts: list[dict[str, Any]] | None = None, hardware_note: str = "",
+                        hardware_changes: list[str] | None = None) -> list[Any]:
     from . import agent
 
     run = _state(ctx)
+    args = {"code": code, "model_file": model_file, "recipe_file": recipe_file, "title": title, "summary": summary,
+            "tags": tags, "parts": parts, "hardware_note": hardware_note, "hardware_changes": hardware_changes}
     await run.queue.put({"type": "tool", "name": "submit_design"})
-    await run.queue.put({"type": "code", "code": code})
-    text, check, _ = await agent._check(code, False)
+    if code and not model_file:
+        await run.queue.put({"type": "code", "code": code})
+    text, check, _ = await agent.check_any(args, run.root, False)
     for e in check["events"]:
         await run.queue.put(e)
     if not check["ok"]:
         return ["Not saved, fix these problems first.\n" + text]
-    run.last_good = {"code": code, "stats": check["stats"]}
+    run.last_good = agent.good_from(args, check["stats"])
     problem = parts_lib.check_submission(run.hardware_mode, parts or [], hardware_note) or runs.hold_submit(run.run_id)
     if problem:
         return [problem]
-    run.final = {"code": code, "title": title, "summary": summary, "tags": list(tags or []),
-                 "parts": list(parts or []), "hardware_note": hardware_note}
+    run.final = agent.final_from(args, check["stats"])
     return ["Saved. The task is complete; reply with one short sentence and stop."]
 
 
@@ -371,7 +371,7 @@ async def design_loop(
         raise claude_code.ClaudeCodeError("Claude Code is not installed. Open Settings > AI connections and install it.")
 
     token = "bprun_" + secrets.token_urlsafe(32)
-    run = RunState(run_id=run_id, vision=vision, hardware_mode=hardware_mode)
+    run = RunState(run_id=run_id, vision=vision, hardware_mode=hardware_mode, root=workdir)
     _RUNS[token] = run
     if workdir is None:
         workdir = tempfile.mkdtemp(prefix="bp-run-", dir=str(config.CACHE_DIR))

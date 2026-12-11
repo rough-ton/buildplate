@@ -132,7 +132,7 @@ Settings files from before connections existed are converted automatically on fi
 ├── cache/             rendered STL, 3MF and PNG files (safe to delete)
 ├── workspaces/        one working folder per design: attached files, design.scad, and whatever the agent keeps there
 ├── workspace-state/   Buildplate's saved agent conversations for each working folder (outside the agent's reach)
-├── designs/           reserved for exports
+├── designs/           files of versions saved as model files: designs/<id>/v<n>/ (model, view.stl, recipe)
 ├── libraries/         your own OpenSCAD libraries
 ├── tools/claude-code/ Claude Code, installed when you add a Claude plan connection
 ├── tools/copilot/     GitHub's Copilot runtime, downloaded when you add a Copilot plan connection

@@ -176,3 +176,13 @@ The buttons at the bottom of the inspector download:
 
   Bambu Studio and OrcaSlicer show "The 3mf file has invalid config, load geometry data only" for any 3MF that was not saved by Bambu Studio. That is expected: the file carries geometry only, and the slicer applies your current printer, filament and process presets.
 - **SCAD** to keep editing in OpenSCAD itself.
+
+### Versions saved as model files
+
+When you ask the agent to adapt an attached model (a 3MF or STL), it may edit that model directly instead of writing new OpenSCAD. That version is then saved as the model file:
+
+- The viewer shows every part as placed, and **Checks** reports each part's size, watertightness and bed placement.
+- The **Code** tab lists the version's files and the recipe: the script the agent wrote to produce it from your attachment. The **SCAD** button becomes **Recipe** and downloads that script.
+- **3MF** downloads the project as the agent saved it. A Bambu Studio or OrcaSlicer project keeps its plates, colours, extruders and print settings, and opens without the "load geometry data only" message. **STL** downloads every part as one mesh.
+- A follow-up such as "make it fit a 4000 mAh battery" continues from the working folder: the agent edits its recipe and runs it again.
+- If the original model had a designer and license (Bambu and Printables projects usually do), the attribution is kept in the 3MF. Studio shows the license and warns when it doesn't allow commercial use.

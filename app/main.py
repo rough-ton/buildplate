@@ -8,6 +8,7 @@ import json
 import platform
 import re
 import contextlib
+from pathlib import Path
 import shutil
 import time
 from contextlib import asynccontextmanager
@@ -23,6 +24,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
 
 from . import agent, auth, auth_methods, claude_code, claude_runtime, config, connections, db, mcmaster, openscad, parts, printers, sandbox, search, terminal, workspace
+from . import meshfiles
 from . import reference as references
 from . import runs as live_runs
 from .mcp_server import mcp
@@ -770,11 +772,44 @@ async def design(design_id: str):
     d["code"] = v["scad"] if v else ""
     d["params"] = openscad.parse_parameters(d["code"])
     d["param_values"] = _param_values(v)
+    d.update(_model_info(design_id, v))
     for ver in d["versions"]:
         ver["bom"] = json.loads(ver.get("bom") or "null")
         ver["built"] = json.loads(ver.get("built") or "null")
         ver["param_values"] = _param_values(ver)
+        ver["kind"] = ver.get("kind") or "scad"
+        ver["attribution"] = meshfiles.load_json(ver.get("attribution")) or {}
     return d
+
+
+def _model_info(design_id: str, v: dict[str, Any] | None) -> dict[str, Any]:
+    """For a version saved as a model file: its files, recipe, attribution and the
+    address Studio's viewer loads (issue #48)."""
+    if not v or v.get("kind") != "mesh":
+        return {"kind": "scad", "files": [], "view_url": None, "recipe": None, "attribution": {}, "license_note": "", "recipe_text": None}
+    files = meshfiles.load_json(v.get("files")) or []
+    attribution = meshfiles.load_json(v.get("attribution")) or {}
+    base = f"/api/designs/{design_id}/versions/{v['version']}/files"
+    recipe_file = next((f["name"] for f in files if f["role"] == "recipe"), None)
+    text = None
+    if recipe_file:
+        with contextlib.suppress(OSError):
+            text = (meshfiles.version_dir(design_id, v["version"]) / recipe_file).read_text(errors="replace")[:200_000]
+    return {
+        "kind": "mesh", "files": [{**f, "url": f"{base}/{f['name']}"} for f in files], "view_url": f"{base}/view.stl",
+        "recipe": meshfiles.load_json(v.get("recipe")), "recipe_text": text, "attribution": attribution,
+        "license_note": meshfiles.license_note(attribution),
+    }
+
+
+@app.get("/api/designs/{design_id}/versions/{version}/files/{name}")
+async def version_file(design_id: str, version: int, name: str):
+    """A file stored with a version saved as a model file."""
+    v = db.get_version(design_id, version)
+    files = meshfiles.load_json((v or {}).get("files")) or []
+    if not v or name not in {f["name"] for f in files}:
+        raise HTTPException(404)
+    return FileResponse(meshfiles.version_dir(design_id, version) / name, filename=name)
 
 
 def _param_values(v: dict[str, Any] | None) -> dict[str, Any]:
@@ -911,6 +946,7 @@ async def design_version(design_id: str, version: int):
         raise HTTPException(404)
     v["params"] = openscad.parse_parameters(v["scad"])
     v["param_values"] = _param_values(v)
+    v.update(_model_info(design_id, v))
     return v
 
 
@@ -995,6 +1031,15 @@ async def download(design_id: str, format: str = "stl", version: int | None = No
         raise HTTPException(404)
     stem = re.sub(r"[^A-Za-z0-9_-]+", "-", d["title"]).strip("-").lower() or "design"
     stem = f"{stem}-v{v['version']}"
+    if v.get("kind") == "mesh":
+        if format == "png":  # the Library's thumbnail: a render of every part as placed
+            view = meshfiles.version_dir(design_id, v["version"]) / "view.stl"
+            try:
+                p = (await openscad.render(f'import("{view.as_posix()}", convexity=10);', "png")).path
+            except openscad.RenderError as exc:
+                raise HTTPException(422, str(exc))
+            return FileResponse(p, filename=f"{stem}.png")
+        return _download_model(design_id, v, format, stem)
     if format == "scad":
         return Response(v["scad"], media_type="text/plain", headers={"Content-Disposition": f'attachment; filename="{stem}.scad"'})
     # Without explicit values, a download matches what Studio shows: the saved tuned values.
@@ -1009,6 +1054,30 @@ async def download(design_id: str, format: str = "stl", version: int | None = No
     except openscad.RenderError as exc:
         raise HTTPException(422, str(exc))
     return FileResponse(p, filename=f"{stem}.{format}")
+
+
+def _download_model(design_id: str, v: dict[str, Any], format: str, stem: str):
+    """Downloads for a version saved as a model file: the stored project or mesh, an
+    STL of every part as placed, or the recipe script."""
+    folder = meshfiles.version_dir(design_id, v["version"])
+    files = {f["role"]: f for f in meshfiles.load_json(v.get("files")) or []}
+    model = folder / files["model"]["name"] if "model" in files else None
+    if format == "3mf" and model and model.suffix == ".3mf":
+        return FileResponse(model, filename=f"{stem}.3mf")
+    if format == "3mf" and model:
+        import trimesh
+
+        out = config.CACHE_DIR / f"{design_id}-v{v['version']}.3mf"
+        trimesh.load(str(model), force="mesh").export(str(out))
+        return FileResponse(out, filename=f"{stem}.3mf")
+    if format == "stl":
+        return FileResponse(model if model and model.suffix == ".stl" else folder / "view.stl", filename=f"{stem}.stl")
+    if format in ("recipe", "scad") and "recipe" in files:
+        name = files["recipe"]["name"]
+        return FileResponse(folder / name, filename=f"{stem}-recipe{Path(name).suffix}")
+    if format == "scad":
+        raise HTTPException(404, "This version was saved as a model file and has no OpenSCAD source.")
+    raise HTTPException(400, "format must be stl, 3mf or recipe for this version")
 
 
 # ---- usage ---------------------------------------------------------------------

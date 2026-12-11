@@ -643,3 +643,8 @@ dialog.pp.part-dialog { width: min(640px, calc(100vw - 32px)); height: fit-conte
 .subsection > .hint { margin-top: 0; }
 .check-row { display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 500; }
 .check-row input { width: auto; margin: 0; }
+
+/* ---------- versions saved as model files ---------- */
+.model-info .file-list { margin: 0; padding-left: 18px; }
+.model-info .recipe { max-height: 360px; overflow: auto; padding: 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--panel); font-size: 12px; white-space: pre; }
+.license-note { color: var(--warn, var(--ink-2)); }

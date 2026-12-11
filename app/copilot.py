@@ -24,6 +24,7 @@ import tempfile
 import time
 from typing import Any, AsyncIterator
 
+from . import agent as agent_schemas
 from . import agent_tools, config, db, providers, runs
 from . import parts as parts_lib
 from .auth_methods import MethodError
@@ -173,33 +174,16 @@ You are running inside Buildplate. Use only Buildplate's tools. Pass the complet
 source to check_design and submit_design every time."""
 
 _SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
-    "check_design": (
-        "Render OpenSCAD code, validate the resulting mesh for 3D printing (size, watertightness, bed placement, "
-        "build volume) and return a report with a preview image (iso, front, right and top views). "
-        "Call this before submitting and after every fix.",
-        {"type": "object", "properties": {"code": {"type": "string", "description": "Complete OpenSCAD source"}}, "required": ["code"]},
-    ),
+    "check_design": (agent_schemas.CHECK_DESCRIPTION, agent_schemas.TOOLS[0]["function"]["parameters"]),
     "list_parts": (
         "Search the user's parts inventory and the hardware catalog (screws, heat-set inserts, nuts, washers, magnets, "
         "bearings, standoffs...). Returns each part's id or key, quantity on hand, and the hole, pocket and nut-trap "
         "sizes to model it with.",
         {"type": "object", "properties": {"query": {"type": "string"}, "category": {"type": "string"}}},
     ),
-    "submit_design": (
-        "Save the final, checked design. Ends the task. The code is checked again and only saved if it renders. "
-        "parts lists every hardware part the design uses as {part: id, key or name, quantity, use}; hardware_note "
-        "explains unavoidable hardware when none was asked for.",
-        {
-            "type": "object",
-            "properties": {
-                "code": {"type": "string"}, "title": {"type": "string"}, "summary": {"type": "string"},
-                "tags": {"type": "array", "items": {"type": "string"}},
-                "parts": {"type": "array", "items": {"type": "object"}},
-                "hardware_note": {"type": "string"},
-            },
-            "required": ["code", "title", "summary"],
-        },
-    ),
+    "submit_design": (agent_schemas.SUBMIT_DESCRIPTION + " parts lists every hardware part the design uses as {part: id, "
+                      "key or name, quantity, use}; hardware_note explains unavoidable hardware when none was asked for.",
+                      agent_schemas.TOOLS[1]["function"]["parameters"]),
     "update_progress": (runs.UPDATE_PROGRESS_DESCRIPTION, runs.UPDATE_PROGRESS_SCHEMA),
     "ask_user": (runs.ASK_USER_DESCRIPTION, runs.ASK_USER_SCHEMA),
 }
@@ -269,12 +253,13 @@ async def design_loop(
         out["tools"].append("check_design")
         out["checks"] += 1
         put({"type": "tool", "name": "check_design"})
-        put({"type": "code", "code": code})
-        text, check, img = await agent._check(code, vision)
+        if code and not args.get("model_file"):
+            put({"type": "code", "code": code})
+        text, check, img = await agent.check_any(args, tools.root if tools else None, vision)
         for e in check["events"]:
             put(e)
         if check["ok"]:
-            out["last_good"] = {"code": code, "stats": check["stats"]}
+            out["last_good"] = agent.good_from(args, check["stats"])
         if out["checks"] > max_iterations + 1:
             text += "\n\nThat was the last check allowed for this request. Submit the best version now."
         text = runs.with_messages(run_id, text)
@@ -307,22 +292,19 @@ async def design_loop(
         code = str(args.get("code") or "")
         out["tools"].append("submit_design")
         put({"type": "tool", "name": "submit_design"})
-        put({"type": "code", "code": code})
-        text, check, _ = await agent._check(code, False)
+        if code and not args.get("model_file"):
+            put({"type": "code", "code": code})
+        text, check, _ = await agent.check_any(args, tools.root if tools else None, False)
         for e in check["events"]:
             put(e)
         if not check["ok"]:
             return ToolResult(text_result_for_llm="Not saved, fix these problems first.\n" + text, result_type="failure")
-        out["last_good"] = {"code": code, "stats": check["stats"]}
+        out["last_good"] = agent.good_from(args, check["stats"])
         problem = (parts_lib.check_submission(hardware_mode, args.get("parts") or [], str(args.get("hardware_note") or ""))
                    or runs.hold_submit(run_id))
         if problem:
             return ToolResult(text_result_for_llm=problem, result_type="failure")
-        out["final"] = {
-            "code": code, "title": str(args.get("title") or ""), "summary": str(args.get("summary") or ""),
-            "tags": list(args.get("tags") or []), "parts": list(args.get("parts") or []),
-            "hardware_note": str(args.get("hardware_note") or ""),
-        }
+        out["final"] = agent.final_from(args, check["stats"])
         return ToolResult(text_result_for_llm="Saved. The task is complete.")
 
     handlers = {"check_design": check_design, "list_parts": list_parts, "submit_design": submit_design,

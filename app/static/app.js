@@ -48,6 +48,8 @@ function toast(msg, kind = "") {
   setTimeout(() => el.remove(), kind === "bad" ? 6500 : 3200);
 }
 
+const fmtBytes = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round((n || 0) / 1024))} KB`);
+
 async function api(path, opts = {}) {
   const init = { ...opts, headers: { ...(opts.headers || {}) } };
   if (opts.json !== undefined) {
@@ -289,6 +291,8 @@ async function Studio(root, [designId]) {
   const s = {
     designId: designId || null,
     title: "Untitled",
+    kind: "scad", // "mesh": the version on the plate is a 3MF/STL the agent edited (issue #48)
+    model: null, // for a mesh version: view_url, files, recipe_text, license_note
     code: "",
     savedCode: "",
     version: 0,
@@ -486,6 +490,7 @@ async function Studio(root, [designId]) {
   function renderTab() {
     tabCount();
     tabBody.innerHTML = "";
+    if (s.tab === "code" && s.kind === "mesh" && !s.code.trim()) return renderModelInfo();
     if (s.tab === "code") { tabBody.append(codeWrap); requestAnimationFrame(() => cm.refresh()); return; }
     if (s.tab === "params") return renderParams();
     if (s.tab === "checks") return renderChecks();
@@ -543,7 +548,24 @@ async function Studio(root, [designId]) {
     tabBody.append(wrap);
   }
 
+  // The Code tab for a version saved as a model file: what it is, its files and recipe.
+  function renderModelInfo() {
+    const m = s.model || {};
+    const wrap = h("div", { class: "checks model-info" },
+      h("p", {}, "The agent saved this version as a model file it edited, rather than as OpenSCAD code. Ask for changes in the chat; it continues from these files."),
+      m.license_note ? h("p", { class: "license-note" }, m.license_note) : null,
+      h("p", { class: "h3" }, "Files"),
+      h("ul", { class: "file-list" }, ...(m.files || []).filter((f) => f.role !== "view").map((f) =>
+        h("li", {}, h("a", { href: f.url, download: f.original || f.name }, f.original || f.name), h("span", { class: "hint" }, ` ${f.role}, ${fmtBytes(f.bytes)}`)))));
+    if (m.recipe_text) wrap.append(h("p", { class: "h3" }, "Recipe"), h("p", { class: "hint" }, "The script that produced this version from the attached files."), h("pre", { class: "recipe mono" }, m.recipe_text));
+    tabBody.append(wrap);
+  }
+
   function renderParams() {
+    if (!s.params.length && s.kind === "mesh") {
+      tabBody.append(h("div", { class: "empty" }, h("h3", {}, "No parameters"), "This version is a model file the agent edited. Ask in the chat for changes, such as a different battery size: it re-runs its recipe with the new values."));
+      return;
+    }
     if (!s.params.length) {
       tabBody.append(h("div", { class: "empty" }, h("h3", {}, "No parameters"), "Parameters appear here when the design declares Customizer variables at the top of its code."));
       return;
@@ -677,6 +699,7 @@ async function Studio(root, [designId]) {
     const ver = await api(`/api/designs/${s.designId}/versions/${v}`);
     s.version = v;
     loadBom();
+    setModel(ver);
     setCode(ver.scad, true);
     s.params = ver.params;
     s.overrides = { ...(ver.param_values || {}) };
@@ -702,7 +725,10 @@ async function Studio(root, [designId]) {
   // ---- rendering
   let renderSeq = 0;
   async function renderModel() {
-    if (!s.code.trim()) return;
+    if (!s.code.trim()) {
+      if (s.kind === "mesh" && s.model?.view_url) return showModelFile();
+      return;
+    }
     const seq = ++renderSeq;
     busy.hidden = false;
     try {
@@ -718,6 +744,30 @@ async function Studio(root, [designId]) {
     } finally {
       if (seq === renderSeq) busy.hidden = true;
     }
+  }
+
+  // A version saved as a model file: load its stored mesh rather than rendering code.
+  async function showModelFile() {
+    const seq = ++renderSeq;
+    busy.hidden = false;
+    try {
+      await viewer.load(s.model.view_url);
+      if (seq !== renderSeq) return;
+      emptyEl.hidden = true;
+      s.stats = s.versions.find((v) => v.version === s.version)?.stats || null;
+      showReadout();
+      if (s.tab === "checks") renderTab(); else tabCount();
+    } catch (err) {
+      if (seq === renderSeq) toast(err.message, "bad");
+    } finally {
+      if (seq === renderSeq) busy.hidden = true;
+    }
+  }
+
+  function setModel(info) {
+    s.kind = info.kind || "scad";
+    s.model = s.kind === "mesh" ? info : null;
+    exportRow.querySelector('[data-fmt="scad"]').innerHTML = icons.download + (s.kind === "mesh" ? "Recipe" : "SCAD");
   }
 
   function showReadout() {
@@ -763,6 +813,11 @@ async function Studio(root, [designId]) {
   exportRow.addEventListener("click", async (e) => {
     const b = e.target.closest("button[data-fmt]"); if (!b) return;
     const fmt = b.dataset.fmt;
+    if (s.kind === "mesh" && !s.code.trim() && s.designId) {
+      if (fmt === "scad" && !s.model?.recipe_text) return toast("This version is a model file and has no OpenSCAD source.");
+      location.href = `/api/designs/${s.designId}/download?${new URLSearchParams({ format: fmt === "scad" ? "recipe" : fmt, version: s.version })}`;
+      return;
+    }
     if (!s.code.trim()) return toast("Nothing to export yet.");
     const params = Object.keys(s.overrides).length ? s.overrides : null;
     if (s.designId && s.code === s.savedCode) {
@@ -1030,6 +1085,7 @@ async function Studio(root, [designId]) {
             if (ev.hardware_mode && ev.hardware_mode !== "ask") hwSel.value = ev.hardware_mode;
             await reloadDesign(false);
             renderModel();
+            if (ev.license_note) msgEl.append(h("p", { class: "hint license-note" }, ev.license_note));
             if (ev.bom?.some((p) => p.to_buy)) msgEl.append(h("p", { class: "hint" }, `This design needs parts you don't have. `, h("a", { href: "#", onclick: (e) => { e.preventDefault(); s.tab = "parts"; renderTab(); } }, "See the parts list")));
           } else if (ev.type === "error") {
             totals = ev.totals || totals;
@@ -1099,6 +1155,7 @@ async function Studio(root, [designId]) {
     tags.el.hidden = false;
     s.versions = d.versions;
     s.version = d.current_version;
+    setModel(d);
     const mode = d.versions.at(-1)?.hardware_mode;
     if (mode && mode !== "ask") hwSel.value = mode;
     loadBom();
