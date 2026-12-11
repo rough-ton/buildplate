@@ -181,7 +181,7 @@ Buildplate is an open-source project by Mike Roughton ([about.mroughton.com](htt
 released under the MIT license. If you like this project and it saves you time at the printer,
 please consider supporting its development with a coffee on Ko-fi.
 
-<a href="https://ko-fi.com/Z5V52C7LZU" target="_blank" rel="noopener noreferrer"><img height="36" style="border:0px;height:36px;" src="https://storage.ko-fi.com/cdn/kofi2.png?v=6" border="0" alt="Support me on Ko-fi" /></a>
+<a href='https://ko-fi.com/Z5V52C7LZU' target='_blank'><img height='36' style='border:0px;height:36px;' src='https://storage.ko-fi.com/cdn/kofi2.png?v=6' border='0' alt='Buy Me a Coffee at ko-fi.com' /></a>
 
 ## Contributing
 
