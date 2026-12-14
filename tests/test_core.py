@@ -87,6 +87,20 @@ def test_render_and_validate(sf):
         asyncio.run(osc.render("cube(", "stl"))
 
 
+def test_design_total_counts_every_run(sf):
+    db = sf["db"]
+    design = db.create_design("hook", "studio")
+    assert db.get_design(design)["total"] is None
+    usage = {"input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 0, "cache_write_tokens": 0,
+             "total_tokens": 120, "cost_usd": 0.5, "cost_known": True}
+    for status in ("ok", "error"):
+        rid = db.start_run(design, "a hook", "anthropic", "m", "studio")
+        db.add_step(rid, 1, usage, 10, [])
+        db.finish_run(rid, status)
+    want = {"tokens": 240, "cost_usd": 1.0, "cost_known": True}
+    assert db.get_design(design)["total"] == want and db.list_designs()[0]["total"] == want
+
+
 def test_usage_accounting(sf):
     db = sf["db"]
     rid = db.start_run(None, "a hook", "anthropic", "m", "studio")
