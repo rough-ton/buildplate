@@ -72,6 +72,7 @@ def detect() -> dict[str, Any]:
     elif re.search(r"\bmanifold\b", h):
         info["manifold"] = "--enable=manifold"
     info["binstl"] = "binstl" in h
+    info["lazy_union"] = "lazy-union" in h  # development builds only, as in the Docker image
     info["xvfb"] = bool(shutil.which("xvfb-run"))
     return info
 
@@ -380,7 +381,7 @@ def mesh_stats(stl_path: Path) -> dict[str, Any]:
 async def validate(code: str, params: dict[str, Any] | None = None) -> tuple[RenderResult, dict[str, Any]]:
     res = await render(code, "stl", params)
     stats = await asyncio.to_thread(mesh_stats, res.path)
-    if layout.uses_layout(code):
+    if uses_layout(code):
         lay = await print_layout(code, params)
         # parts are checked one by one on their plates, not as the assembled whole
         whole = ("exceeds the build volume", "from the centre", "below the bed", "is floating", "separate bodies")
@@ -422,6 +423,12 @@ def split_bodies(mesh):
     # Largest first, so the main part is "part-1" in the slicer.
     bodies.sort(key=lambda b: abs(b.volume), reverse=True)
     return bodies
+
+
+def uses_layout(code: str) -> bool:
+    """Whether to lay the design out for printing. Keeping its parts apart takes an
+    OpenSCAD with lazy-union; with an older one the design renders as it did before."""
+    return layout.uses_layout(code) and bool(detect().get("lazy_union"))
 
 
 async def print_layout(code: str, params: dict[str, Any] | None = None) -> layout.Layout:
@@ -490,7 +497,7 @@ async def export_3mf(code: str, params: dict[str, Any] | None = None) -> Path:
     """
     import trimesh
 
-    if layout.uses_layout(code):
+    if uses_layout(code):
         return (await layout_file(code, "3mf", params))[0]
     stl = (await render(code, "stl", params)).path
     # Own cache key, so 3MF files cached by older versions (one object) are not reused.

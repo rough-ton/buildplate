@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
 
-from . import agent, auth, auth_methods, claude_code, claude_runtime, config, connections, db, layout, mcmaster, openscad, parts, printers, sandbox, search, terminal, workspace
+from . import agent, auth, auth_methods, claude_code, claude_runtime, config, connections, db, mcmaster, openscad, parts, printers, sandbox, search, terminal, workspace
 from . import meshfiles
 from . import reference as references
 from . import runs as live_runs
@@ -1054,7 +1054,7 @@ async def download(design_id: str, format: str = "stl", version: int | None = No
     try:
         if format == "3mf":
             p = await openscad.export_3mf(v["scad"], overrides)
-        elif format == "stl" and layout.uses_layout(v["scad"]):
+        elif format == "stl" and openscad.uses_layout(v["scad"]):
             p = await openscad.layout_download(v["scad"], overrides)
         elif format in ("stl", "png"):
             p = (await openscad.render(v["scad"], format, overrides)).path

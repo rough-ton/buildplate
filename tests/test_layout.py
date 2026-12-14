@@ -78,9 +78,17 @@ def osc(tmp_path, monkeypatch):
 
     for m in (config, settings, openscad):
         importlib.reload(m)
-    if not openscad.detect()["available"]:
-        pytest.skip("needs OpenSCAD")
+    if not openscad.detect().get("lazy_union"):
+        pytest.skip("needs an OpenSCAD with lazy-union")
     return openscad
+
+
+def test_without_lazy_union_the_design_renders_as_before(osc, monkeypatch):
+    real = osc.detect()
+    monkeypatch.setattr(osc, "detect", lambda: {**real, "lazy_union": False})
+    code = "// buildplate: parts\ncube(10);\ntranslate([20, 0, 0]) cube(5);\n"
+    _, stats = asyncio.run(osc.validate(code))
+    assert "layout" not in stats and stats["bodies"] == 2
 
 
 def test_touching_parts_stay_separate(osc):
