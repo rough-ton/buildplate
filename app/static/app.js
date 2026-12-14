@@ -899,20 +899,29 @@ async function Studio(root, [designId]) {
     return el;
   }
 
+  // One line under each reply: model, tokens, and cost only where the request is billed.
+  // The rest is a click away. Tokens are everything in and out, cached included.
   function usagePills(t, steps) {
-    return h("div", { class: "msg-meta", title: "Tokens used by this request" },
-      h("span", { class: "pill tabular" }, `${fmtInt(t.input_tokens)} in`),
-      h("span", { class: "pill tabular" }, `${fmtInt(t.output_tokens)} out`),
-      t.cache_read_tokens ? h("span", { class: "pill tabular" }, `${fmtInt(t.cache_read_tokens)} cached`) : null,
-      t.billing === "subscription"
-        ? h("span", { class: "pill accent" }, costView("subscription", 0, true, t.est_cost_usd))
-        : h("span", { class: "pill accent tabular" }, fmtCost(t.cost_usd, t.cost_known)),
-      steps ? h("span", { class: "pill" }, `${steps} step${steps > 1 ? "s" : ""}`) : null);
+    const read = t.cache_read_tokens || 0, write = t.cache_write_tokens || 0;
+    const billed = t.billing !== "subscription";
+    const rows = [
+      `${fmtInt(Math.max(0, t.input_tokens - read - write))} input`,
+      `${fmtInt(t.output_tokens)} output`,
+      `${fmtInt(read)} cache read`,
+      `${fmtInt(write)} cache write`,
+      steps ? `${steps} step${steps > 1 ? "s" : ""}` : null,
+    ].filter(Boolean);
+    return h("details", { class: "msg-meta" },
+      h("summary", { class: "tabular", title: "Show the token breakdown" },
+        [t.model, `${fmtTokens(t.input_tokens + t.output_tokens)} tokens`, billed ? fmtCost(t.cost_usd, t.cost_known) : null].filter(Boolean).join(" \u00b7 ")),
+      h("div", { class: "msg-meta-detail tabular" }, rows.join(" \u00b7 "),
+        billed ? null : h("span", {}, " \u00b7 ", costView("subscription", 0, true, t.est_cost_usd))));
   }
 
   function updateSessionMeter() {
     const t = s.sessionTokens;
-    sessionMeter.textContent = t.input || t.output ? `This session: ${fmtTokens(t.input + t.output)} tokens, ${fmtCost(t.cost)}` : "";
+    sessionMeter.textContent = t.input || t.output
+      ? `This session: ${fmtTokens(t.input + t.output)} tokens${t.cost ? `, ${fmtCost(t.cost)}` : ""}` : "";
   }
 
   // Show the hardware question as choices; picking one re-sends the request with it.

@@ -371,6 +371,7 @@ async def run(
     totals["cost_usd"] = 0.0
     totals["cost_known"] = True
     totals["billing"] = method.billing
+    totals["model"] = model
     state: dict[str, Any] = {"final": None, "last_good": None, "totals": totals, "session_id": None, "transcript": None}
 
     # The design's working folder, and the session a follow-up on this connection continues.
