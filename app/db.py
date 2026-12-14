@@ -506,12 +506,25 @@ def list_designs(
     args.append(limit)
     with tx() as c:
         rows = _rows(c.execute(sql, args))
+        totals = _totals(c, [r["id"] for r in rows])
     for r in rows:
+        r["total"] = totals.get(r["id"])
         r["stats"] = json.loads(r["stats"] or "{}")
         r["tags"] = json.loads(r["tags"] or "[]")
         r["models"] = json.loads(r["models"] or "[]")
         _attach_run(r)
     return rows
+
+
+def _totals(c, ids: list[str]) -> dict[str, dict[str, Any]]:
+    """What each design has used across all its runs, including ones that saved nothing.
+    Plan runs cost 0, so cost_usd is only what was billed per use."""
+    rows = c.execute(
+        "SELECT design_id, SUM(input_tokens + output_tokens), SUM(cost_usd), MIN(cost_known) FROM runs "
+        f"WHERE design_id IN ({','.join('?' * len(ids))}) GROUP BY design_id",
+        ids,
+    ).fetchall()
+    return {r[0]: {"tokens": r[1], "cost_usd": r[2], "cost_known": bool(r[3])} for r in rows}
 
 
 def _attach_run(row: dict[str, Any]) -> None:
@@ -609,6 +622,7 @@ def get_design(design_id: str) -> dict[str, Any] | None:
         for m in design["messages"]:
             m["reference"] = json.loads(m["reference"]) if m["reference"] else None
         design["tags"] = [r[0] for r in c.execute("SELECT tag FROM design_tags WHERE design_id=? ORDER BY tag", (design_id,))]
+        design["total"] = _totals(c, [design_id]).get(design_id)
     for v in design["versions"]:
         v["stats"] = json.loads(v["stats"] or "{}")
         _attach_run(v)

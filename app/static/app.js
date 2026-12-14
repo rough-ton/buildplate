@@ -27,6 +27,13 @@ function costView(billing, cost, known = true, est = null) {
     : `Included in your Claude plan, so you are not charged for it. At API list prices it would cost about ${fmtCost(est)}.`;
   return h("span", { class: "plan-cost", title }, h("span", { class: "tabular" }, est == null ? "n/a" : `~${fmtCost(est)}`), h("span", { class: "pill plan-tag" }, "plan"));
 }
+// Tokens, and what was billed, for every request on this design so far
+function totalText(t) {
+  if (!t?.tokens) return "";
+  const cost = t.cost_usd || !t.cost_known ? ` \u00b7 ${fmtCost(t.cost_usd, t.cost_known)}` : "";
+  return `${fmtTokens(t.tokens)} tokens${cost}`;
+}
+
 const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 
 function h(tag, attrs = {}, ...kids) {
@@ -310,7 +317,7 @@ async function Studio(root, [designId]) {
     preview: null,
     running: false,
     abort: null,
-    sessionTokens: { input: 0, output: 0, cost: 0 },
+    total: null, // what the open design has used so far
     tab: "params",
     bom: null,
     ref: null, // reference file attached to the next request
@@ -332,7 +339,7 @@ async function Studio(root, [designId]) {
   const fileInput = h("input", { type: "file", accept: REFERENCE_ACCEPT, hidden: true });
   const attachBtn = h("button", { class: "btn btn-ghost btn-sm", type: "button", html: icons.attach, title: "Attach a reference: a picture, STL, 3MF, SCAD or G-code file", "aria-label": "Attach a reference file" });
   const refSlot = h("div", { class: "ref-slot", hidden: true });
-  const sessionMeter = h("span", { class: "hint tabular", style: "margin:0" });
+  const totalMeter = h("span", { class: "hint tabular", style: "margin:0" });
   // How to handle screws, inserts, magnets and other hardware for the next request.
   const hwSel = h("select", { class: "hw-select", "aria-label": "Hardware for this request", title: "How to handle screws, inserts, magnets and other hardware" },
     ...Object.entries(HARDWARE_MODES).map(([v, l]) => h("option", { value: v }, `Hardware: ${l}`)));
@@ -363,7 +370,7 @@ async function Studio(root, [designId]) {
     chat,
     h("div", { class: "composer" }, refSlot, prompt, fileInput,
       h("div", { class: "composer-foot" }, picker, attachBtn, h("span", { class: "spacer" }), sendBtn),
-      h("div", { class: "row composer-meta" }, hwSel, webBtn, planNote, noModelNote, h("span", { class: "spacer" }), sessionMeter)));
+      h("div", { class: "row composer-meta" }, hwSel, webBtn, planNote, noModelNote, h("span", { class: "spacer" }), totalMeter)));
 
   // ---- center: stage
   const viewEl = h("div", { class: "viewer" });
@@ -931,10 +938,8 @@ async function Studio(root, [designId]) {
         billed ? null : h("span", {}, " \u00b7 ", costView("subscription", 0, true, t.est_cost_usd))));
   }
 
-  function updateSessionMeter() {
-    const t = s.sessionTokens;
-    sessionMeter.textContent = t.input || t.output
-      ? `This session: ${fmtTokens(t.input + t.output)} tokens${t.cost ? `, ${fmtCost(t.cost)}` : ""}` : "";
+  function updateTotalMeter() {
+    totalMeter.textContent = totalText(s.total) ? `This design: ${totalText(s.total)}` : "";
   }
 
   // Show the hardware question as choices; picking one re-sends the request with it.
@@ -1135,11 +1140,9 @@ async function Studio(root, [designId]) {
       status.remove();
       if (totals) {
         msgEl.append(usagePills(totals, steps, (Date.now() - started) / 1000));
-        s.sessionTokens.input += totals.input_tokens;
-        s.sessionTokens.output += totals.output_tokens;
-        s.sessionTokens.cost += totals.cost_usd;
-        updateSessionMeter();
       }
+      // failed and stopped requests count too, so ask the server rather than adding up here
+      if (s.designId) api(`/api/designs/${s.designId}`).then((d) => { s.total = d.total; updateTotalMeter(); }).catch(() => {});
       s.running = false;
       s.abort = null;
       s.inFlight = null;
@@ -1184,6 +1187,8 @@ async function Studio(root, [designId]) {
     tags.el.hidden = false;
     s.versions = d.versions;
     s.version = d.current_version;
+    s.total = d.total;
+    updateTotalMeter();
     setModel(d);
     const mode = d.versions.at(-1)?.hardware_mode;
     if (mode && mode !== "ask") hwSel.value = mode;
@@ -1269,7 +1274,7 @@ async function Studio(root, [designId]) {
     intro();
     if (keep?.code != null) { restoreUnsaved(keep); renderModel(); }
   }
-  updateSessionMeter();
+  updateTotalMeter();
   setTimeout(() => prompt.focus(), 0);
 
   return () => { persist(); window.removeEventListener("pagehide", persist); saveValuesNow(); s.abort?.abort(); viewer.dispose(); };
@@ -1861,6 +1866,7 @@ async function Library(root) {
         h("div", { class: "lib-info" },
           h("h3", { title: d.title }, d.title),
           h("div", { class: "meta", title: `Last modified ${updated.toLocaleString()}` }, `Updated ${ago(d.updated_at)}`),
+          h("div", { class: "meta tabular", title: "Every request on this design" }, totalText(d.total) || "\u00a0"),
           h("div", { class: "made-by" },
             h("span", { class: `pill made-by-pill ${by.kind}`, title: by.title }, h("span", { class: "made-by-label" }, by.label)),
             others.length ? h("span", { class: "pill", title: `Earlier versions also used:\n${others.map((m) => `${providerName(m.provider) || "External"} \u00b7 ${m.model}`).join("\n")}` }, `+${others.length}`) : null),
