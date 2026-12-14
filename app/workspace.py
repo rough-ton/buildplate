@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -97,6 +98,62 @@ def link(design_id: str, ws: str) -> None:
         db.link_workspace(design_id, ws)
 
 
+# The agent's shell can put symlinks anywhere in its workspace, and Buildplate itself
+# writes there outside the sandbox. These helpers never follow one.
+def _open_dir(root: Path, folder: str = "") -> int:
+    """A descriptor for root, or for a folder directly inside it (made if missing).
+    Raises OSError if that folder is a link or not a folder."""
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    if not folder:
+        return fd
+    try:
+        try:
+            os.mkdir(folder, dir_fd=fd)
+        except FileExistsError:
+            pass
+        return os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def _create(dir_fd: int, name: str, data: bytes) -> None:
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=dir_fd)
+    with open(fd, "wb") as fh:
+        fh.write(data)
+
+
+def new_file(root: Path, folder: str, name: str, data: bytes) -> Path:
+    """Write a new file in root/folder, numbering the name if it is taken."""
+    dfd = _open_dir(root, folder)
+    try:
+        candidate, i = name, 1
+        while True:
+            try:
+                _create(dfd, candidate, data)
+                return root / folder / candidate
+            except FileExistsError:
+                candidate = f"{Path(name).stem}-{i}{Path(name).suffix}"
+                i += 1
+    finally:
+        os.close(dfd)
+
+
+def replace_file(root: Path, name: str, data: bytes) -> None:
+    """Write root/name by renaming a new file over it, so a symlink or hard link
+    planted there is replaced rather than written through."""
+    dfd = _open_dir(root)
+    tmp = f".{name}.{secrets.token_hex(8)}"
+    try:
+        _create(dfd, tmp, data)
+        try:
+            os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except OSError:
+            os.unlink(tmp, dir_fd=dfd)
+            raise
+    finally:
+        os.close(dfd)
+
+
 def add_attachment(ws: str, ref: dict[str, Any]) -> str | None:
     """Copy a reference file's original into the workspace's attachments folder.
     Returns its path relative to the workspace."""
@@ -105,19 +162,26 @@ def add_attachment(ws: str, ref: dict[str, Any]) -> str | None:
     src = reference.source_path(ref.get("id"))
     if src is None:
         return None
-    folder = path(ws) / "attachments"
-    folder.mkdir(exist_ok=True)
     name = Path(ref.get("name") or src.name).name or src.name
-    dest = folder / name
-    if dest.exists() and dest.stat().st_size != src.stat().st_size:
-        dest = folder / f"{dest.stem}-{ref['id'][-6:]}{dest.suffix}"
-    if not dest.exists():
-        shutil.copyfile(src, dest)
-    return str(dest.relative_to(path(ws)))
+    try:
+        dfd = _open_dir(path(ws), "attachments")
+    except OSError:
+        return None  # attachments/ has been replaced by a link or a file
+    try:
+        for name in (name, f"{Path(name).stem}-{ref['id'][-6:]}{Path(name).suffix}"):
+            try:
+                found = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            except FileNotFoundError:
+                break
+            if stat.S_ISREG(found.st_mode) and found.st_size == src.stat().st_size:
+                return f"attachments/{name}"  # copied by an earlier request
+    finally:
+        os.close(dfd)
+    return str(new_file(path(ws), "attachments", name, src.read_bytes()).relative_to(path(ws)))
 
 
 def save_design(ws: str, code: str) -> None:
-    (path(ws) / "design.scad").write_text(code)
+    replace_file(path(ws), "design.scad", code.encode())
 
 
 def remove(ws: str | None) -> None:

@@ -36,7 +36,7 @@ from . import parts as parts_lib
 from .agent import CHECK_DESCRIPTION, SUBMIT_DESCRIPTION
 
 SERVER_NAME = "buildplate"
-TOOL_NAMES = ("check_design", "submit_design", "list_parts", "update_progress", "ask_user")
+TOOL_NAMES = ("check_design", "submit_design", "list_parts", "update_progress", "ask_user", "web_fetch")
 # Claude Code's built-in tools, by the names Buildplate's own runtimes use for the same thing
 BUILTIN_NAMES = {"Bash": "bash", "Read": "read_file", "Write": "write_file", "Edit": "edit_file",
                  "WebFetch": "web_fetch", "WebSearch": "web_search"}
@@ -52,6 +52,7 @@ class RunState:
     final: dict[str, Any] | None = None
     last_good: dict[str, Any] | None = None
     root: str | None = None  # the design's working folder, for model files
+    tools: agent_tools.Context | None = None  # for web_fetch and its network policy
 
 
 _RUNS: dict[str, RunState] = {}
@@ -162,6 +163,20 @@ async def submit_design(title: str, summary: str, ctx: Context, code: str = "", 
     return ["Saved. The task is complete; reply with one short sentence and stop."]
 
 
+@run_mcp.tool(description=agent_tools.WEB_FETCH["description"], structured_output=False)
+async def web_fetch(url: str, ctx: Context) -> list[Any]:
+    """Instead of Claude Code's WebFetch, which connects directly and so could reach
+    private addresses: this one goes through the egress proxy and the run's policy."""
+    run = _state(ctx)
+    if run.tools is None:
+        return ["Web access isn't available for this request."]
+    await run.queue.put({"type": "tool", "name": "web_fetch", "detail": url[:200]})
+    out: list[Any] = [runs.with_messages(run.run_id, await agent_tools.web_fetch(run.tools, url))]
+    out += [Image(data=base64.b64decode(b), format="png") for b in run.tools.images]
+    run.tools.images.clear()
+    return out
+
+
 # ---- running Claude Code ------------------------------------------------------------------
 TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "cache_write_1h_tokens", "total_tokens")
 
@@ -251,13 +266,9 @@ def builtin_tools(ctx: agent_tools.Context | None, workdir: str) -> tuple[list[s
         tools.append("Bash")
         allow.append("Bash")
     if ctx.policy.web:
-        tools += ["WebFetch", "WebSearch"]
-        allow.append("WebSearch")
-        if ctx.policy.mode == "open":
-            allow.append("WebFetch")
-        else:
-            hosts = list(ctx.policy.allowlist) + (list(netpolicy.PYPI_HOSTS) if ctx.policy.pypi else [])
-            allow += [f"WebFetch(domain:{h})" for h in hosts]
+        # Pages are fetched by Buildplate's web_fetch (above), never Claude Code's WebFetch
+        tools.append("WebSearch")  # runs on Anthropic's side
+        allow += ["WebSearch", f"mcp__{SERVER_NAME}__web_fetch"]
     return tools, allow, deny
 
 
@@ -371,7 +382,7 @@ async def design_loop(
         raise claude_code.ClaudeCodeError("Claude Code is not installed. Open Settings > AI connections and install it.")
 
     token = "bprun_" + secrets.token_urlsafe(32)
-    run = RunState(run_id=run_id, vision=vision, hardware_mode=hardware_mode, root=workdir)
+    run = RunState(run_id=run_id, vision=vision, hardware_mode=hardware_mode, root=workdir, tools=tools)
     _RUNS[token] = run
     if workdir is None:
         workdir = tempfile.mkdtemp(prefix="bp-run-", dir=str(config.CACHE_DIR))
