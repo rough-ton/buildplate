@@ -899,9 +899,14 @@ async function Studio(root, [designId]) {
     return el;
   }
 
-  // One line under each reply: model, tokens, and cost only where the request is billed.
+  // One line under each reply: model, tokens, time taken, and cost only where the request is billed.
   // The rest is a click away. Tokens are everything in and out, cached included.
-  function usagePills(t, steps) {
+  function fmtElapsed(seconds) {
+    const n = Math.round(seconds);
+    return n < 60 ? `${n}s` : n < 3600 ? `${Math.floor(n / 60)}m ${n % 60}s` : `${Math.floor(n / 3600)}h ${Math.floor((n % 3600) / 60)}m`;
+  }
+
+  function usagePills(t, steps, seconds = null) {
     const read = t.cache_read_tokens || 0, write = t.cache_write_tokens || 0;
     const billed = t.billing !== "subscription";
     const rows = [
@@ -913,7 +918,8 @@ async function Studio(root, [designId]) {
     ].filter(Boolean);
     return h("details", { class: "msg-meta" },
       h("summary", { class: "tabular", title: "Show the token breakdown" },
-        [t.model, `${fmtTokens(t.input_tokens + t.output_tokens)} tokens`, billed ? fmtCost(t.cost_usd, t.cost_known) : null].filter(Boolean).join(" \u00b7 ")),
+        [t.model, `${fmtTokens(t.input_tokens + t.output_tokens)} tokens`,
+          seconds == null ? null : fmtElapsed(seconds), billed ? fmtCost(t.cost_usd, t.cost_known) : null].filter(Boolean).join(" \u00b7 ")),
       h("div", { class: "msg-meta-detail tabular" }, rows.join(" \u00b7 "),
         billed ? null : h("span", {}, " \u00b7 ", costView("subscription", 0, true, t.est_cost_usd))));
   }
@@ -1041,6 +1047,7 @@ async function Studio(root, [designId]) {
     s.runId = null;
     s.pendingBubbles = [];
     s.abort = new AbortController();
+    const started = Date.now();
     try {
       const res = await fetch("/api/generate", {
         method: "POST",
@@ -1114,7 +1121,7 @@ async function Studio(root, [designId]) {
     } finally {
       status.remove();
       if (totals) {
-        msgEl.append(usagePills(totals, steps));
+        msgEl.append(usagePills(totals, steps, (Date.now() - started) / 1000));
         s.sessionTokens.input += totals.input_tokens;
         s.sessionTokens.output += totals.output_tokens;
         s.sessionTokens.cost += totals.cost_usd;
@@ -1180,7 +1187,7 @@ async function Studio(root, [designId]) {
         if (m.role === "user") addUser(m.content, m.reference);
         else {
           const r = byRun[m.run_id];
-          addAI(m.content, r ? usagePills({ ...r, cost_known: !!r.cost_known }, r.iterations) : null);
+          addAI(m.content, r ? usagePills({ ...r, cost_known: !!r.cost_known }, r.iterations, r.ended_at ? r.ended_at - r.started_at : null) : null);
         }
       }
       if (d.messages.length) chat.prepend(h("p", { class: "hint", style: "text-align:center" }, `${d.versions.length} version${d.versions.length === 1 ? "" : "s"}, last updated ${ago(d.updated_at)}`));
