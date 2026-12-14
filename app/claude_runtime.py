@@ -388,7 +388,9 @@ async def design_loop(
         }}}, fh)
 
     args = build_args(str(binary), model, system + SYSTEM_SUFFIX, mcp_path, max_iterations + 2, resume, interactive, tools, workdir)
-    extra_env = {"MCP_TOOL_TIMEOUT": str((runs.QUESTION_TIMEOUT + 60) * 1000)}
+    extra_env = {"MCP_TOOL_TIMEOUT": str((runs.QUESTION_TIMEOUT + 60) * 1000),
+                 # a tool result can carry a mid-run message of up to runs.MAX_MESSAGE characters
+                 "MAX_MCP_OUTPUT_TOKENS": "100000"}
     if tools is not None and tools.shell:
         # every shell command goes through the sandbox, and so does Claude Code itself
         extra_env["CLAUDE_CODE_SHELL_PREFIX"] = shell_wrapper(tools, confdir)

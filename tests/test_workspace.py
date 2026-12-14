@@ -248,6 +248,11 @@ def test_run_endpoints(env, monkeypatch):
     r = client.post("/api/runs/nope/answer", json={"question_id": "q_x", "answers": ["A"]})
     assert r.status_code == 409
     assert client.post("/api/runs/nope/message", json={"text": ""}).status_code == 422
+    # one limit for the box, whether it starts a run or lands in one
+    assert client.post("/api/runs/nope/message", json={"text": "x" * 100_000}).status_code == 409
+    assert client.post("/api/runs/nope/message", json={"text": "x" * 100_001}).status_code == 422
+    r = client.post("/api/generate", json={"prompt": "x" * 100_001})
+    assert r.status_code == 422 and r.json()["detail"][0]["loc"][-1] == "prompt"
 
 
 def test_closing_the_stream_cancels_the_run(env, monkeypatch):

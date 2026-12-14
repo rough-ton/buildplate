@@ -25,7 +25,7 @@ from typing import Any, Callable
 QUESTION_TIMEOUT = 10 * 60  # seconds to wait for the user's answer
 MAX_QUESTIONS = 4
 MAX_OPTIONS = 6
-MAX_MESSAGE = 4000
+MAX_MESSAGE = 100_000  # characters in one request or mid-run message
 PROGRESS_STATES = ("pending", "in_progress", "done")
 
 ASK_USER_DESCRIPTION = (

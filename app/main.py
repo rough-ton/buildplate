@@ -89,7 +89,7 @@ class PasswordBody(BaseModel):
 
 
 class GenerateBody(BaseModel):
-    prompt: str = Field(min_length=1, max_length=8000)
+    prompt: str = Field(min_length=1, max_length=live_runs.MAX_MESSAGE)
     design_id: str | None = None
     code: str | None = None
     connection: str | None = None
