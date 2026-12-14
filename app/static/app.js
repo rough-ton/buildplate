@@ -50,6 +50,14 @@ function toast(msg, kind = "") {
 
 const fmtBytes = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round((n || 0) / 1024))} KB`);
 
+// The server's reason for a failed request. Validation errors (422) arrive as a list.
+function errorText(body, status) {
+  const msg = body && (body.detail || body.error);
+  if (Array.isArray(msg)) return msg.map((e) => `${e.loc?.at(-1) ?? "request"}: ${e.msg}`).join("; ");
+  if (!msg) return `Request failed (${status})`;
+  return typeof msg === "string" ? msg : JSON.stringify(msg);
+}
+
 async function api(path, opts = {}) {
   const init = { ...opts, headers: { ...(opts.headers || {}) } };
   if (opts.json !== undefined) {
@@ -61,8 +69,7 @@ async function api(path, opts = {}) {
   const type = res.headers.get("content-type") || "";
   const body = type.includes("json") ? await res.json() : await res.text();
   if (!res.ok) {
-    const msg = (body && (body.detail || body.error)) || `Request failed (${res.status})`;
-    const err = new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+    const err = new Error(errorText(body, res.status));
     err.body = body;
     throw err;
   }
@@ -1040,6 +1047,12 @@ async function Studio(root, [designId]) {
         signal: s.abort.signal,
       });
       if (res.status === 401) { showLogin(); return; }
+      if (!res.ok) {
+        // refused before the run started: give the request and its attachment back
+        if (!prompt.value.trim()) prompt.value = text;
+        if (ref && !s.ref) { s.ref = ref; showRef(); }
+        throw new Error(errorText(await res.json().catch(() => null), res.status));
+      }
       const reader = res.body.getReader();
       const dec = new TextDecoder();
       let buf = "";
