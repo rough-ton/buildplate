@@ -474,15 +474,10 @@ async def web_fetch(ctx: Context, url: str) -> str:
                 final = str(resp.url)
     except httpx.HTTPError as exc:
         return f"Couldn't fetch {url}: {exc}"
-    folder = ctx.root / "downloads"
-    folder.mkdir(exist_ok=True)
-    name = _download_name(final, ctype)
-    dest = folder / name
-    i = 1
-    while dest.exists():
-        dest = folder / f"{Path(name).stem}-{i}{Path(name).suffix}"
-        i += 1
-    dest.write_bytes(bytes(body))
+    try:
+        dest = workspace.new_file(ctx.root, "downloads", _download_name(final, ctype), bytes(body))
+    except OSError as exc:
+        return f"Couldn't save {url}: downloads/ must be a regular folder ({exc.strerror})."
     rel = dest.relative_to(ctx.root)
     if ctype.startswith("image/"):
         if ctx.vision:

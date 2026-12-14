@@ -366,12 +366,12 @@ def test_claude_code_gets_sandboxed_tools(env):
     ctx.shell = True  # as on a Linux host with Landlock
     workdir = str(ctx.root)
     args = claude_runtime.build_args("claude", "sonnet", "sys", "/x/mcp.json", 8, None, True, ctx, workdir)
-    assert args[args.index("--tools") + 1] == "Read,Write,Edit,Bash,WebFetch,WebSearch" and "--restricted" in args
+    assert args[args.index("--tools") + 1] == "Read,Write,Edit,Bash,WebSearch" and "--restricted" in args
     allowed = args[args.index("--allowedTools") + 1].split(",")
     assert "Bash" in allowed and f"Read(/{workdir}/**)" in allowed and "WebFetch" not in allowed
-    assert "WebFetch(domain:heltec.org)" in allowed and "WebFetch(domain:pypi.org)" in allowed
+    assert "mcp__buildplate__web_fetch" in allowed
     denied = args[args.index("--disallowedTools") + 1].split(",")
-    assert f"Write(/{workdir}/.claude/**)" in denied and "Bash" not in denied
+    assert f"Write(/{workdir}/.claude/**)" in denied and "Bash" not in denied and "WebFetch" in denied
     confdir = str(env.tmp / "conf")
     os.makedirs(confdir)
     wrapper = claude_runtime.shell_wrapper(ctx, confdir)
@@ -382,6 +382,42 @@ def test_claude_code_gets_sandboxed_tools(env):
     outer = claude_runtime.outer_sandbox(ctx, sys.executable, confdir, "c_1")
     assert outer[-1] == "--" and f"--port {env.config.PORT}" in " ".join(outer) and "--port 443" in " ".join(outer)
     assert "--ro " + confdir in " ".join(outer)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX symlinks and dir_fd")
+def test_workspace_writes_never_follow_links(env, monkeypatch):
+    from app import reference, workspace
+
+    src = env.tmp / "a.stl"
+    src.write_bytes(b"solid")
+    monkeypatch.setattr(reference, "source_path", lambda _id: src)
+    ref = {"id": "ref_abcdef123456", "name": "a.stl"}
+    first = workspace.for_run(None)
+    assert workspace.add_attachment(first, ref) == workspace.add_attachment(first, ref) == "attachments/a.stl"
+
+    ws = workspace.for_run(None)
+    root = workspace.path(ws)
+    outside = env.tmp / "outside"
+    outside.mkdir()
+    (outside / "victim").write_text("keep")
+
+    os.symlink(outside / "victim", root / "design.scad")
+    workspace.save_design(ws, "cube(1);")
+    assert not (root / "design.scad").is_symlink() and (root / "design.scad").read_text() == "cube(1);"
+    os.link(outside / "victim", root / "hard")
+    workspace.replace_file(root, "hard", b"new")
+
+    (root / "downloads").mkdir()
+    os.symlink(outside / "made", root / "downloads" / "page.html")  # dangling
+    assert workspace.new_file(root, "downloads", "page.html", b"x").name == "page-1.html"
+
+    for folder in ("linked", "attachments"):
+        os.symlink(outside, root / folder)
+    with pytest.raises(OSError):
+        workspace.new_file(root, "linked", "f", b"x")
+    assert workspace.add_attachment(ws, ref) is None
+
+    assert [p.name for p in outside.iterdir()] == ["victim"] and (outside / "victim").read_text() == "keep"
 
 
 # ---- the real sandbox (Linux with Landlock ABI 4+) -----------------------------------------
