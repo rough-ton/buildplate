@@ -472,6 +472,7 @@ async def design_loop(
                     state["session_id"] = ev["session_id"]
                 if resolved_model != model:
                     db.set_run_model(run_id, resolved_model)
+                    totals["model"] = resolved_model
                     try:
                         connections.note_resolved(connection_id, model, resolved_model)
                     except Exception:  # only a label in the model picker; never fail the run

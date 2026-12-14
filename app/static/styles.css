@@ -208,7 +208,9 @@ label { display: block; font-weight: 500; margin-bottom: 4px; }
 .msg-user { align-self: flex-end; background: var(--accent-soft); padding: 9px 12px; border-radius: 12px 12px 3px 12px; max-width: 88%; white-space: pre-wrap; }
 .msg-ai { padding: 2px 0; }
 .msg-ai .body { white-space: pre-wrap; }
-.msg-meta { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.msg-meta { margin-top: 8px; color: var(--ink-3); font-size: 12.5px; }
+.msg-meta summary { cursor: pointer; }
+.msg-meta-detail { margin-top: 4px; }
 .trace { margin-top: 6px; border-left: 2px solid var(--line); padding-left: 10px; display: flex; flex-direction: column; gap: 3px; color: var(--ink-3); font-size: 12.5px; }
 .trace .ok { color: var(--good); }
 .trace .fail { color: var(--bad); }
