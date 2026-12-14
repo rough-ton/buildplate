@@ -167,6 +167,18 @@ def write_3mf(lay: Layout, path) -> None:
         z.writestr("Metadata/model_settings.config", config)
 
 
+def write_zip(lay: Layout, path) -> None:
+    """One STL per plate, each in that plate's own coordinates: an STL can't say which
+    plate a part is on, so all plates in one file would be wider than the bed."""
+    import trimesh
+
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for plate, (ox, oy) in enumerate(lay.origins, 1):
+            mesh = trimesh.util.concatenate([m for m, p in zip(lay.parts, lay.plate_of) if p == plate])
+            mesh.apply_translation((-ox, -oy, 0))
+            z.writestr(f"plate-{plate}.stl", mesh.export(file_type="stl"))
+
+
 def build(meshes: list[Any], code: str, printer: dict[str, Any]) -> Layout:
     bx, by, bz = float(printer["bed_x"]), float(printer["bed_y"]), float(printer["bed_z"])
     round_bed = printer.get("shape") == "round"

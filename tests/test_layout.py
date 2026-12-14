@@ -45,6 +45,20 @@ def test_the_3mf_keeps_each_part_on_its_plate(tmp_path):
     assert len(proj.parts) == 2 and proj.plates == {1: [1], 2: [2]}
 
 
+def test_the_zip_has_one_stl_per_plate_on_the_bed(tmp_path):
+    import io
+    import zipfile
+
+    lay = layout.build([trimesh.creation.box((120, 120, 10)),
+                        trimesh.creation.box((120, 120, 10), trimesh.transformations.translation_matrix((0, 0, 20)))], "", PRINTER)
+    layout.write_zip(lay, tmp_path / "p.zip")
+    with zipfile.ZipFile(tmp_path / "p.zip") as z:
+        assert z.namelist() == ["plate-1.stl", "plate-2.stl"]
+        for name in z.namelist():
+            m = trimesh.load(io.BytesIO(z.read(name)), file_type="stl")
+            assert (m.bounds[0] >= -0.01).all() and (m.bounds[1, :2] <= 200).all()
+
+
 def test_overlapping_shapes_are_reported():
     a = trimesh.creation.box((10, 10, 10))
     b = trimesh.creation.box((10, 10, 10), trimesh.transformations.translation_matrix((5, 0, 0)))
@@ -75,3 +89,9 @@ def test_touching_parts_stay_separate(osc):
     assert stats["layout"]["parts"] == 2 and stats["layout"]["plates"] == 1 and not stats["issues"]
     p = asyncio.run(osc.export_3mf(code))
     assert len(trimesh.load(str(p), force="scene").geometry) == 2
+
+
+def test_a_multi_plate_design_downloads_as_a_zip(osc):
+    code = "// buildplate: parts\ncube([200, 200, 5]);\ntranslate([0, 0, 5]) cube([200, 200, 5]);\n"
+    assert asyncio.run(osc.layout_download(code)).suffix == ".zip"
+    assert asyncio.run(osc.layout_download("// buildplate: parts\ncube(10);\n")).suffix == ".stl"

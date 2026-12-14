@@ -455,7 +455,8 @@ def _scene(meshes):
 
 
 async def layout_file(code: str, fmt: str, params: dict[str, Any] | None = None) -> tuple[Path, layout.Layout]:
-    """The print layout as an STL (all plates side by side) or a 3MF (one object per part)."""
+    """The print layout as an STL (all plates side by side, for the viewer), a zip of one
+    STL per plate, or a 3MF (one object per part)."""
     lay = await print_layout(code, params)
     stl = (await render(code, "stl", params)).path
     key_src = json.dumps([stl.stem, code, store.get()["printer"], "layout-v1"], sort_keys=True)
@@ -466,10 +467,18 @@ async def layout_file(code: str, fmt: str, params: dict[str, Any] | None = None)
         tmp = out.with_name(out.stem + f".tmp.{fmt}")
         if fmt == "3mf":
             layout.write_3mf(lay, tmp)
+        elif fmt == "zip":
+            layout.write_zip(lay, tmp)
         else:
             trimesh.util.concatenate(lay.parts).export(str(tmp), file_type=fmt)
         tmp.replace(out)
     return out, lay
+
+
+async def layout_download(code: str, params: dict[str, Any] | None = None) -> Path:
+    """The layout's STL download: a plain STL for one plate, else a zip of them."""
+    path, lay = await layout_file(code, "stl", params)
+    return path if len(lay.origins) == 1 else (await layout_file(code, "zip", params))[0]
 
 
 async def export_3mf(code: str, params: dict[str, Any] | None = None) -> Path:

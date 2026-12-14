@@ -841,7 +841,8 @@ async function Studio(root, [designId]) {
     try {
       b.disabled = true;
       const r = await api("/api/render", { method: "POST", json: { code: s.code, params, format: fmt } });
-      download(r.url, `${slug(titleInput.value)}.${fmt}`);
+      // several plates come as a zip with one STL each
+      download(r.download || r.url, `${slug(titleInput.value)}.${r.download ? "zip" : fmt}`);
     } catch (err) { toast(err.message, "bad"); } finally { b.disabled = false; }
   });
 
