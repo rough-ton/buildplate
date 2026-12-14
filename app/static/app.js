@@ -376,6 +376,9 @@ async function Studio(root, [designId]) {
   const viewEl = h("div", { class: "viewer" });
   const emptyEl = h("div", { class: "viewer-empty" }, h("div", {}, h("strong", {}, "Nothing on the plate yet"), "Describe a part on the left, or paste OpenSCAD into the Code tab."));
   const readout = h("div", { class: "readout" });
+  // Multi-part designs: the plates as they will print, or the parts as they fit together
+  const layoutBtn = h("button", { class: "btn btn-sm layout-toggle", hidden: true, title: "Switch between the print layout and the assembled model",
+    onclick: () => { s.assembled = !s.assembled; renderModel(); } });
   const busy = h("div", { class: "busy-veil", hidden: true }, h("span", { class: "pill" }, h("span", { class: "spinner" }), "Rendering"));
   const viewSeg = h("div", { class: "seg", role: "group", "aria-label": "Camera" },
     ...["iso", "front", "right", "top"].map((v) => h("button", { "data-view": v, class: v === "iso" ? "on" : "" }, v[0].toUpperCase() + v.slice(1))));
@@ -394,7 +397,7 @@ async function Studio(root, [designId]) {
   fillPrinters();
   const stage = h("section", { class: "stage", "data-m": "stage" },
     h("div", { class: "stage-bar" }, viewSeg, wireBtn, h("span", { class: "spacer" }), h("span", { class: "printer-chip" }, printerIconEl, printerSel)),
-    viewEl, emptyEl, readout, busy);
+    viewEl, emptyEl, readout, layoutBtn, busy);
 
   // ---- right: inspector
   const tabs = h("div", { class: "tabs", role: "tablist" });
@@ -746,9 +749,13 @@ async function Studio(root, [designId]) {
     const seq = ++renderSeq;
     busy.hidden = false;
     try {
-      const r = await api("/api/render", { method: "POST", json: { code: s.code, params: Object.keys(s.overrides).length ? s.overrides : null } });
+      const assembled = !!s.assembled;
+      const r = await api("/api/render", { method: "POST", json: { code: s.code, params: Object.keys(s.overrides).length ? s.overrides : null, assembled } });
       if (seq !== renderSeq) return;
-      await viewer.load(r.url);
+      const lay = r.stats?.layout;
+      layoutBtn.hidden = !lay;
+      if (lay) layoutBtn.textContent = assembled ? "Assembled" : `Print layout: ${lay.parts} part${lay.parts > 1 ? "s" : ""}, ${lay.plates} plate${lay.plates > 1 ? "s" : ""}`;
+      await viewer.load(r.url, lay && !assembled ? lay : null);
       emptyEl.hidden = true;
       s.stats = r.stats;
       showReadout();
@@ -764,6 +771,7 @@ async function Studio(root, [designId]) {
   async function showModelFile() {
     const seq = ++renderSeq;
     busy.hidden = false;
+    layoutBtn.hidden = true;
     try {
       await viewer.load(s.model.view_url);
       if (seq !== renderSeq) return;
@@ -847,7 +855,8 @@ async function Studio(root, [designId]) {
     try {
       b.disabled = true;
       const r = await api("/api/render", { method: "POST", json: { code: s.code, params, format: fmt } });
-      download(r.url, `${slug(titleInput.value)}.${fmt}`);
+      // several plates come as a zip with one STL each
+      download(r.download || r.url, `${slug(titleInput.value)}.${r.download ? "zip" : fmt}`);
     } catch (err) { toast(err.message, "bad"); } finally { b.disabled = false; }
   });
 

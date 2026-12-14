@@ -16,7 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from . import config
+from . import config, layout
 from .settings import store
 
 VIEWS = {
@@ -72,6 +72,7 @@ def detect() -> dict[str, Any]:
     elif re.search(r"\bmanifold\b", h):
         info["manifold"] = "--enable=manifold"
     info["binstl"] = "binstl" in h
+    info["lazy_union"] = "lazy-union" in h  # development builds only, as in the Docker image
     info["xvfb"] = bool(shutil.which("xvfb-run"))
     return info
 
@@ -241,6 +242,7 @@ async def render(
     params: dict[str, Any] | None = None,
     view: str = "iso",
     size: int | None = None,
+    separate: bool = False,
 ) -> RenderResult:
     if not detect()["available"]:
         raise RenderError("OpenSCAD is not installed in this container.")
@@ -260,6 +262,8 @@ async def render(
             f"--colorscheme={s['render']['colorscheme']}",
             f"--camera={VIEWS.get(view, VIEWS['iso'])}",
         ]
+    elif fmt == "3mf" and separate:
+        extra = ["--enable=lazy-union"]  # one object per top-level shape
     elif fmt == "stl" and detect().get("binstl"):
         extra = ["--export-format=binstl"]
     defines = _define_args(params)
@@ -377,6 +381,12 @@ def mesh_stats(stl_path: Path) -> dict[str, Any]:
 async def validate(code: str, params: dict[str, Any] | None = None) -> tuple[RenderResult, dict[str, Any]]:
     res = await render(code, "stl", params)
     stats = await asyncio.to_thread(mesh_stats, res.path)
+    if uses_layout(code):
+        lay = await print_layout(code, params)
+        # parts are checked one by one on their plates, not as the assembled whole
+        whole = ("exceeds the build volume", "from the centre", "below the bed", "is floating", "separate bodies")
+        stats["issues"] = [i for i in stats["issues"] if not any(w in i for w in whole)] + lay.issues
+        stats["layout"] = lay.info()
     if res.warnings:
         stats["openscad_warnings"] = res.warnings[:10]
     return res, stats
@@ -415,6 +425,69 @@ def split_bodies(mesh):
     return bodies
 
 
+def uses_layout(code: str) -> bool:
+    """Whether to lay the design out for printing. Keeping its parts apart takes an
+    OpenSCAD with lazy-union; with an older one the design renders as it did before."""
+    return layout.uses_layout(code) and bool(detect().get("lazy_union"))
+
+
+async def print_layout(code: str, params: dict[str, Any] | None = None) -> layout.Layout:
+    """The design's parts, oriented and arranged for the active printer."""
+    res = await render(code, "3mf", params, separate=True)
+    printer = store.get()["printer"]
+
+    def build() -> layout.Layout:
+        import trimesh
+
+        scene = trimesh.load(str(res.path), force="scene")
+        nodes = []
+        for node in scene.graph.nodes_geometry:
+            transform, name = scene.graph[node]
+            mesh = scene.geometry[name].copy()
+            mesh.apply_transform(transform)
+            number = re.findall(r"\d+", name)
+            nodes.append((int(number[-1]) if number else 0, mesh))
+        return layout.build([m for _, m in sorted(nodes, key=lambda n: n[0])], code, printer)
+
+    return await asyncio.to_thread(build)
+
+
+def _scene(meshes):
+    import trimesh
+
+    scene = trimesh.Scene()
+    for i, body in enumerate(meshes, start=1):
+        scene.add_geometry(body, node_name=f"part-{i}", geom_name=f"part-{i}")
+    return scene
+
+
+async def layout_file(code: str, fmt: str, params: dict[str, Any] | None = None) -> tuple[Path, layout.Layout]:
+    """The print layout as an STL (all plates side by side, for the viewer), a zip of one
+    STL per plate, or a 3MF (one object per part)."""
+    lay = await print_layout(code, params)
+    stl = (await render(code, "stl", params)).path
+    key_src = json.dumps([stl.stem, code, store.get()["printer"], "layout-v1"], sort_keys=True)
+    out = config.CACHE_DIR / f"{hashlib.sha256(key_src.encode()).hexdigest()[:24]}.{fmt}"
+    if not (out.exists() and out.stat().st_size > 0):
+        import trimesh
+
+        tmp = out.with_name(out.stem + f".tmp.{fmt}")
+        if fmt == "3mf":
+            layout.write_3mf(lay, tmp)
+        elif fmt == "zip":
+            layout.write_zip(lay, tmp)
+        else:
+            trimesh.util.concatenate(lay.parts).export(str(tmp), file_type=fmt)
+        tmp.replace(out)
+    return out, lay
+
+
+async def layout_download(code: str, params: dict[str, Any] | None = None) -> Path:
+    """The layout's STL download: a plain STL for one plate, else a zip of them."""
+    path, lay = await layout_file(code, "stl", params)
+    return path if len(lay.origins) == 1 else (await layout_file(code, "zip", params))[0]
+
+
 async def export_3mf(code: str, params: dict[str, Any] | None = None) -> Path:
     """Export a 3MF with one object per separate body.
 
@@ -424,6 +497,8 @@ async def export_3mf(code: str, params: dict[str, Any] | None = None) -> Path:
     """
     import trimesh
 
+    if uses_layout(code):
+        return (await layout_file(code, "3mf", params))[0]
     stl = (await render(code, "stl", params)).path
     # Own cache key, so 3MF files cached by older versions (one object) are not reused.
     key = hashlib.sha256(f"{stl.stem}:split-bodies-v1".encode()).hexdigest()[:24]
@@ -431,9 +506,7 @@ async def export_3mf(code: str, params: dict[str, Any] | None = None) -> Path:
     if out.exists() and out.stat().st_size > 0:
         return out
     mesh = trimesh.load(str(stl), force="mesh")
-    scene = trimesh.Scene()
-    for i, body in enumerate(split_bodies(mesh), start=1):
-        scene.add_geometry(body, node_name=f"part-{i}", geom_name=f"part-{i}")
+    scene = _scene(split_bodies(mesh))
     tmp = out.with_name(out.stem + ".tmp.3mf")
     scene.export(str(tmp), file_type="3mf")
     tmp.replace(out)

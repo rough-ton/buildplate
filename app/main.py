@@ -150,6 +150,7 @@ class CsvBody(BaseModel):
 
 
 class RenderBody(BaseModel):
+    assembled: bool = False  # show a multi-part design as modelled, not as laid out for printing
     code: str
     params: dict[str, Any] | None = None
     format: str = "stl"
@@ -687,7 +688,7 @@ async def reference_image(ref_id: str):
 
 
 # ---- rendering (no AI, no tokens) ------------------------------------------------
-_CACHE_NAME = re.compile(r"^[0-9a-f]{24}\.(stl|3mf|png|off)$")
+_CACHE_NAME = re.compile(r"^[0-9a-f]{24}\.(stl|3mf|png|off|zip)$")
 
 
 @app.post("/api/render")
@@ -700,7 +701,13 @@ async def render(body: RenderBody):
             p = await openscad.export_3mf(body.code, body.params)
             return {"url": f"/api/cache/{p.name}"}
         res, stats = await openscad.validate(body.code, body.params)
-        return {"url": f"/api/cache/{res.path.name}", "stats": stats, "warnings": res.warnings, "log": res.log[-3000:]}
+        path, extra = res.path, {}
+        if "layout" in stats:
+            if not body.assembled:
+                path = (await openscad.layout_file(body.code, "stl", body.params))[0]
+            if stats["layout"]["plates"] > 1:
+                extra["download"] = f"/api/cache/{(await openscad.layout_download(body.code, body.params)).name}"
+        return {"url": f"/api/cache/{path.name}", "stats": stats, "warnings": res.warnings, "log": res.log[-3000:], **extra}
     except openscad.RenderError as exc:
         return JSONResponse({"error": str(exc), "log": exc.log[-4000:]}, status_code=422)
 
@@ -1047,13 +1054,15 @@ async def download(design_id: str, format: str = "stl", version: int | None = No
     try:
         if format == "3mf":
             p = await openscad.export_3mf(v["scad"], overrides)
+        elif format == "stl" and openscad.uses_layout(v["scad"]):
+            p = await openscad.layout_download(v["scad"], overrides)
         elif format in ("stl", "png"):
             p = (await openscad.render(v["scad"], format, overrides)).path
         else:
             raise HTTPException(400, "format must be stl, 3mf, scad or png")
     except openscad.RenderError as exc:
         raise HTTPException(422, str(exc))
-    return FileResponse(p, filename=f"{stem}.{format}")
+    return FileResponse(p, filename=f"{stem}{p.suffix}")
 
 
 def _download_model(design_id: str, v: dict[str, Any], format: str, stem: str):

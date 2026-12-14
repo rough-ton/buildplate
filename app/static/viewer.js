@@ -176,7 +176,22 @@ export class Viewer {
     if (this.mesh) this.mesh.material.color = new THREE.Color(css("--part") || "#3C6E9E");
   }
 
-  async load(url) {
+  // plates: the print layout's {origins, bed}; the mesh is then left where it was arranged.
+  showPlates(plates) {
+    this.isLayout = !!plates;
+    if (this.extraPlates) { this.scene.remove(this.extraPlates); this.extraPlates.traverse((o) => o.geometry?.dispose()); this.extraPlates = null; }
+    if (!plates || plates.origins.length < 2) return;
+    const [w, d] = plates.bed;
+    const line = new THREE.LineBasicMaterial({ color: new THREE.Color(css("--accent") || "#0E8C7A") });
+    this.extraPlates = new THREE.Group();
+    for (const [x, y] of plates.origins.slice(1)) {
+      const pts = [[0, 0], [w, 0], [w, d], [0, d]].map(([a, b]) => new THREE.Vector3(x + a - w / 2, y + b - d / 2, 0));
+      this.extraPlates.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts), line));
+    }
+    this.scene.add(this.extraPlates);
+  }
+
+  async load(url, plates = null) {
     const geo = await this.loader.loadAsync(url);
     geo.computeVertexNormals();
     geo.computeBoundingBox();
@@ -184,7 +199,10 @@ export class Viewer {
     // Only the preview moves; downloads keep the design's own coordinates.
     const bb = geo.boundingBox;
     const c = bb.getCenter(new THREE.Vector3());
-    geo.translate(-c.x, -c.y, -bb.min.z);
+    // A print layout keeps its positions: plate 1's centre goes to the middle of the bed.
+    if (plates) geo.translate(-plates.bed[0] / 2, -plates.bed[1] / 2, 0);
+    else geo.translate(-c.x, -c.y, -bb.min.z);
+    this.showPlates(plates);
     geo.computeBoundingBox();
     this.unhover();
     if (this.mesh) { this.scene.remove(this.mesh); this.mesh.geometry.dispose(); }
@@ -203,6 +221,7 @@ export class Viewer {
 
   clear() {
     this.unhover();
+    this.showPlates(null);
     if (this.mesh) { this.scene.remove(this.mesh); this.mesh.geometry.dispose(); this.mesh = null; }
     this._hasLoaded = false;
   }
@@ -306,7 +325,8 @@ export class Viewer {
   }
 
   hover(e) {
-    if (!this.mesh) return this.unhover();
+    // the layout is one mesh of many parts, so its box is no part's size
+    if (!this.mesh || this.isLayout) return this.unhover();
     const rect = this.renderer.domElement.getBoundingClientRect();
     const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
     this.raycaster.setFromCamera(ndc, this.camera);
