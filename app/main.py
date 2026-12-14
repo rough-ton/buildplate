@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
 
-from . import agent, auth, auth_methods, claude_code, claude_runtime, config, connections, db, mcmaster, openscad, parts, printers, sandbox, search, terminal, workspace
+from . import agent, auth, auth_methods, claude_code, claude_runtime, config, connections, db, layout, mcmaster, openscad, parts, printers, sandbox, search, terminal, workspace
 from . import meshfiles
 from . import reference as references
 from . import runs as live_runs
@@ -150,6 +150,7 @@ class CsvBody(BaseModel):
 
 
 class RenderBody(BaseModel):
+    assembled: bool = False  # show a multi-part design as modelled, not as laid out for printing
     code: str
     params: dict[str, Any] | None = None
     format: str = "stl"
@@ -700,7 +701,10 @@ async def render(body: RenderBody):
             p = await openscad.export_3mf(body.code, body.params)
             return {"url": f"/api/cache/{p.name}"}
         res, stats = await openscad.validate(body.code, body.params)
-        return {"url": f"/api/cache/{res.path.name}", "stats": stats, "warnings": res.warnings, "log": res.log[-3000:]}
+        path = res.path
+        if "layout" in stats and not body.assembled:
+            path = (await openscad.layout_file(body.code, "stl", body.params))[0]
+        return {"url": f"/api/cache/{path.name}", "stats": stats, "warnings": res.warnings, "log": res.log[-3000:]}
     except openscad.RenderError as exc:
         return JSONResponse({"error": str(exc), "log": exc.log[-4000:]}, status_code=422)
 
@@ -1047,6 +1051,8 @@ async def download(design_id: str, format: str = "stl", version: int | None = No
     try:
         if format == "3mf":
             p = await openscad.export_3mf(v["scad"], overrides)
+        elif format == "stl" and layout.uses_layout(v["scad"]):
+            p = (await openscad.layout_file(v["scad"], "stl", overrides))[0]
         elif format in ("stl", "png"):
             p = (await openscad.render(v["scad"], format, overrides)).path
         else:
